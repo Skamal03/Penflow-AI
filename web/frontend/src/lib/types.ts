@@ -1,13 +1,36 @@
 export type Role = 'requester' | 'reviewer' | 'admin';
 
+export type Status =
+  | 'draft'
+  | 'submitted'
+  | 'pending'
+  | 'validating'
+  | 'ownership_pending'
+  | 'ownership_verified'
+  | 'review_pending'
+  | 'approved'
+  | 'rejected'
+  | 'expired'
+  | 'revoked'
+  | 'verified'
+  | 'blocked'
+  | 'queued'
+  | 'running'
+  | 'stopped'
+  | 'cancelled'
+  | 'complete'
+  | 'failed';
+
 export type User = {
   id: string;
   email: string;
   displayName: string;
   role: Role;
   emailVerified: boolean;
+  isActive: boolean;
   planId: string;
   accountType: string;
+  createdAt: string;
 };
 
 export type Target = {
@@ -24,7 +47,7 @@ export type Roe = {
   file_name: string;
   target_ids_json: string;
   scope_json: string;
-  status: 'checking' | 'needs_review' | 'approved' | 'rejected';
+  status: 'draft' | 'submitted' | 'ownership_pending' | 'ownership_verified' | 'review_pending' | 'approved' | 'rejected' | 'expired' | 'revoked';
   automated_decision: string;
   confidence: number | null;
   reasons_json: string;
@@ -36,12 +59,33 @@ export type Roe = {
   scope_token_issued_at: string | null;
 };
 
+export type ScopePolicy = {
+  id: string;
+  roe_id: string;
+  user_id: string;
+  target_id: string;
+  version: number;
+  status: 'draft' | 'active' | 'revoked';
+  policy_json: {
+    selected_tools?: string[];
+    tool_limits?: Record<string, Record<string, unknown>>;
+    blocked_actions?: string[];
+    time_window?: { start?: string; end?: string };
+    max_intrusion_level?: string;
+    target?: { url?: string; host?: string; port?: number; lab_mode?: boolean };
+  };
+  policy_hash: string;
+  created_by: string;
+  created_at: string;
+  expires_at: string;
+};
+
 export type Run = {
   id: string;
   roe_id: string;
   policy_id: string | null;
   target_id: string | null;
-  status: 'queued' | 'running' | 'stopped' | 'complete' | 'failed';
+  status: 'queued' | 'running' | 'stopped' | 'cancelled' | 'complete' | 'failed';
   stage: 'recon' | 'scan' | 'identify' | 'verify';
   started_at: string;
   finished_at: string | null;
@@ -86,4 +130,18 @@ export type Plan = {
   report: string;
   retention: string;
   recommended?: boolean;
+};
+
+export type PlanChangeRequest = {
+  id: string;
+  userId: string;
+  planId: string;
+  status: 'pending_activation' | 'approved' | 'rejected' | 'cancelled';
+  createdAt: string;
+  cancelledAt: string | null;
+  decidedAt: string | null;
+  decidedBy: string | null;
+  decisionNote: string | null;
+  email?: string;
+  displayName?: string;
 };

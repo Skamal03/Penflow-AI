@@ -26,17 +26,17 @@ export function LoginPage() {
       const signedInUser = await signIn(email, password);
       const requestedPath = params.get('returnTo') ?? '';
       const defaultPath = signedInUser.role === 'requester' ? '/app/dashboard'
-        : signedInUser.role === 'reviewer' ? '/' : '/admin/users';
+        : signedInUser.role === 'reviewer' ? '/review' : '/admin/users';
       const allowedReturnPath = requestedPath.startsWith('/') && !requestedPath.startsWith('//')
         && (signedInUser.role === 'requester' ? requestedPath.startsWith('/app/')
-          : signedInUser.role === 'reviewer' ? false
-            : requestedPath.startsWith('/admin/'));
+          : signedInUser.role === 'reviewer' ? requestedPath === '/review' || requestedPath.startsWith('/review/')
+            : requestedPath.startsWith('/admin/') || requestedPath === '/review');
       navigate(allowedReturnPath ? requestedPath : defaultPath, { replace: true });
     }
     catch (caught) { setError((caught as Error).message); }
     finally { setBusy(false); }
   }
-  return <section className="auth-wrap"><span className="eyebrow">ACCOUNT · DEVELOPMENT BUILD</span><h1>Log in.</h1><p className="small">Authentication uses a server-side session in this development build. Scan execution is not connected.</p><form className="form-stack" onSubmit={submit} noValidate>{error && <div className="error-summary" role="alert" aria-live="polite">{error}</div>}<Field label="Email address" name="email" type="email" autoComplete="email" required value={email} onChange={(e) => setEmail(e.target.value)} /><Field label="Password" name="password" type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} /><Button type="submit" disabled={busy}>{busy ? 'Signing in…' : 'Log in'}</Button></form><div className="auth-links"><Link to="/forgot-password">Forgot password?</Link><Link to="/signup">Create an account</Link></div></section>;
+  return <section className="auth-wrap"><span className="eyebrow">ACCOUNT</span><h1>Log in.</h1><p className="small">Authentication uses a server-side session. Your account controls targets, authorization, and test activity.</p><form className="form-stack" onSubmit={submit} noValidate>{error && <div className="error-summary" role="alert" aria-live="polite">{error}</div>}<Field label="Email address" name="email" type="email" autoComplete="email" required value={email} onChange={(e) => setEmail(e.target.value)} /><Field label="Password" name="password" type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} /><Button type="submit" disabled={busy}>{busy ? 'Signing in…' : 'Log in'}</Button></form><div className="auth-links"><Link to="/forgot-password">Forgot password?</Link><Link to="/signup">Create an account</Link></div></section>;
 }
 
 export function SignupPage() {
@@ -50,13 +50,14 @@ export function SignupPage() {
   const [message, setMessage] = useState('');
   const [fields, setFields] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
+  const emailVerificationEnabled = (import.meta.env.VITE_EMAIL_VERIFICATION as string | undefined) === 'true';
   useEffect(() => {
     const firstInvalid = Object.keys(fields)[0];
     if (firstInvalid) document.getElementById(firstInvalid)?.focus();
   }, [fields]);
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setError(''); setFields({}); setBusy(true);
-    try { await signUp({ email, password, displayName, accountType, acceptedTerms }); setMessage('Check your email to continue. If an account already uses this address, we sent a notice instead.'); }
+    try { await signUp({ email, password, displayName, accountType, acceptedTerms }); setMessage(emailVerificationEnabled ? 'Check your email to continue. If an account already uses this address, we sent a notice instead.' : 'Your account is ready. You can sign in now.'); }
     catch (caught) { const apiError = caught as ApiError; setError(apiError.message); setFields(apiError.fields ?? {}); }
     finally { setBusy(false); }
   }

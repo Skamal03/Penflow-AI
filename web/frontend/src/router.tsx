@@ -10,7 +10,6 @@ import {
 } from './pages/AppPages';
 import { LegalPage } from './pages/LegalPages';
 import { PublicPage } from './pages/PublicPages';
-import { ReportPage } from './pages/ReportPage';
 
 function RequireSession() {
   const { user, loading } = useSession();
@@ -27,7 +26,7 @@ function RoleGate({ roles, children }: { roles: Role[]; children: ReactNode }) {
 }
 
 function roleHomePath(role: Role | undefined): string {
-  if (role === 'reviewer') return '/';
+  if (role === 'reviewer') return '/review';
   if (role === 'admin') return '/admin/users';
   return '/app/dashboard';
 }
@@ -63,14 +62,14 @@ function RouteFocus() {
       '/app/roe/new': 'Upload ROE · PenflowAI',
       '/app/runs': 'Test runs · PenflowAI',
       '/app/reports': 'Reports · PenflowAI',
-      '/app/reports/engine': 'Engine report · PenflowAI',
       '/app/billing': 'Billing · PenflowAI',
       '/app/settings': 'Settings · PenflowAI',
-      '/admin/review-queue': 'Review queue · PenflowAI',
       '/admin/users': 'Users · PenflowAI',
       '/admin/tools': 'Tools · PenflowAI',
       '/admin/models': 'Models · PenflowAI',
       '/admin/audit-log': 'Audit log · PenflowAI',
+      '/admin/scope-policies': 'Scope policies · PenflowAI',
+      '/admin/roes': 'ROE documents · PenflowAI',
       '/login': 'Log in · PenflowAI',
       '/signup': 'Sign up · PenflowAI',
       '/forgot-password': 'Forgot password · PenflowAI',
@@ -134,15 +133,17 @@ export function AppRouter() {
         <Route path="/app/runs/:id" element={<RoleGate roles={['requester']}><RunMonitorPage /></RoleGate>} />
         <Route path="/app/findings/:runId" element={<RoleGate roles={['requester']}><FindingsPage /></RoleGate>} />
         <Route path="/app/reports" element={<RoleGate roles={['requester']}><ReportsPage /></RoleGate>} />
-        <Route path="/app/reports/engine" element={<RoleGate roles={['requester']}><ReportPage /></RoleGate>} />
         <Route path="/app/reports/:id" element={<RoleGate roles={['requester']}><ReportViewPage /></RoleGate>} />
         <Route path="/app/billing" element={<RoleGate roles={['requester']}><BillingPage /></RoleGate>} />
         <Route path="/app/settings" element={<SettingsPage />} />
-        <Route path="/admin/review-queue" element={<RoleGate roles={['admin']}><ReviewQueuePage /></RoleGate>} />
+        <Route path="/review" element={<RoleGate roles={['reviewer', 'admin']}><ReviewQueuePage /></RoleGate>} />
         <Route path="/admin/users" element={<RoleGate roles={['admin']}><AdminPage kind="users" /></RoleGate>} />
         <Route path="/admin/tools" element={<RoleGate roles={['admin']}><AdminPage kind="tools" /></RoleGate>} />
         <Route path="/admin/models" element={<RoleGate roles={['admin']}><AdminPage kind="models" /></RoleGate>} />
         <Route path="/admin/audit-log" element={<RoleGate roles={['admin']}><AdminPage kind="audit-log" /></RoleGate>} />
+        <Route path="/admin/scope-policies" element={<RoleGate roles={['admin']}><AdminPage kind="scope-policies" /></RoleGate>} />
+        <Route path="/admin/roes" element={<RoleGate roles={['admin']}><AdminPage kind="roes" /></RoleGate>} />
+        <Route path="/admin/plan-requests" element={<RoleGate roles={['admin']}><AdminPage kind="plan-requests" /></RoleGate>} />
       </Route>
     </Route>
     <Route path="*" element={<CatchAll />} />

@@ -215,6 +215,47 @@ export function ErrorState({ message, onRetry }: { message: string; onRetry?: ()
   return <Alert tone="danger" role="alert"><strong>Could not load this view.</strong> {message}{onRetry && <> <button className="text-button" onClick={onRetry}>Try again</button></>}</Alert>;
 }
 
+export function StatusBadge({ value }: { value: string }) {
+  const success = ['approved', 'verified', 'ownership_verified', 'complete', 'valid', 'passed'].includes(value);
+  const danger = ['rejected', 'blocked', 'failed', 'revoked', 'expired'].includes(value);
+  const warning = ['pending', 'validating', 'submitted', 'ownership_pending', 'review_pending', 'queued', 'running'].includes(value);
+  return <Badge tone={success ? 'success' : danger ? 'critical' : warning ? 'warning' : 'neutral'}>{value.replaceAll('_', ' ')}</Badge>;
+}
+
+export function ConfirmDialog({
+  open,
+  title,
+  description,
+  confirmLabel = 'Confirm',
+  destructive = false,
+  busy = false,
+  onCancel,
+  onConfirm,
+}: {
+  open: boolean;
+  title: string;
+  description: string;
+  confirmLabel?: string;
+  destructive?: boolean;
+  busy?: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  if (!open) return null;
+  return (
+    <div className="confirm-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }}>
+      <div className="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-description">
+        <h2 id="confirm-dialog-title">{title}</h2>
+        <p id="confirm-dialog-description">{description}</p>
+        <div className="hero-actions">
+          <Button variant="quiet" onClick={onCancel} disabled={busy}>Cancel</Button>
+          <Button variant={destructive ? 'danger' : 'primary'} onClick={onConfirm} disabled={busy}>{busy ? 'Working…' : confirmLabel}</Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function StageTracker({ current }: { current: string }) {
   const stages = ['recon', 'scan', 'identify', 'verify'];
   const currentIndex = stages.indexOf(current);
@@ -348,20 +389,27 @@ const navIconMap: Record<string, string> = {
   '/app/billing': 'billing',
   '/app/settings': 'settings',
   '/app/roe/new': 'roe',
-  '/admin/review-queue': 'queue',
   '/admin/users': 'users',
   '/admin/tools': 'tools',
   '/admin/models': 'models',
   '/admin/audit-log': 'audit',
+  '/admin/scope-policies': 'shield',
+  '/admin/roes': 'roe',
+  '/review': 'queue',
 };
 
 export function AppShell({ children }: { children?: ReactNode }) {
   const { user, signOut, switchRole } = useSession();
   const navigate = useNavigate();
-  const [noticeVisible, setNoticeVisible] = useState(() => sessionStorage.getItem('engine-notice-dismissed') !== '1');
   const [switchError, setSwitchError] = useState('');
   const showRoleSwitch = import.meta.env.DEV && import.meta.env.VITE_DEV_ROLE_SWITCH === 'true';
-  const roleLinks = user?.role === 'requester' ? requesterNav : user?.role === 'admin' ? [['/admin/review-queue', 'Review queue'], ['/admin/users', 'Users'], ['/admin/tools', 'Tools'], ['/admin/models', 'Models'], ['/admin/audit-log', 'Audit log']] : [];
+  const roleLinks = user?.role === 'requester'
+    ? requesterNav
+    : user?.role === 'reviewer'
+      ? [['/review', 'Review queue']]
+      : user?.role === 'admin'
+              ? [['/review', 'Review queue'], ['/admin/roes', 'ROE documents'], ['/admin/users', 'Users'], ['/admin/tools', 'Tools'], ['/admin/models', 'Models'], ['/admin/scope-policies', 'Scope policies'], ['/admin/audit-log', 'Audit log'], ['/admin/plan-requests', 'Plan requests']]
+        : [];
 
   async function leave() {
     await signOut();
@@ -378,15 +426,6 @@ export function AppShell({ children }: { children?: ReactNode }) {
         <button className="text-button" onClick={() => void leave()}>Log out</button>
       </div>
     </header>
-    {noticeVisible && (
-      <div className="honesty-banner glass-panel" role="status">
-        <div className="banner-content">
-          <span className="amber-dot" aria-hidden="true" />
-          <span><strong>Engine not connected</strong> — scan activity shown is simulated from seeded data.</span>
-        </div>
-        <button className="banner-dismiss" aria-label="Dismiss engine status for this session" onClick={() => { sessionStorage.setItem('engine-notice-dismissed', '1'); setNoticeVisible(false); }}>Dismiss</button>
-      </div>
-    )}
     <div className="app-layout">
       <aside className="app-sidebar floating-nav glass-panel" aria-label="Workspace navigation">
         <nav aria-label="Workspace links">
@@ -417,9 +456,9 @@ export function AccessDenied({ role }: { role?: Role }) {
   const message = role === 'requester'
     ? 'Your role can access its own dashboard, targets, ROE documents, runs, findings, reports, billing, and settings.'
     : role === 'reviewer'
-      ? 'ROE review and administrator screens are restricted to administrators.'
+      ? 'ROE review is available to reviewer and administrator roles.'
       : 'Your administrator role can access staff tools, model information, users, and the global audit log.';
-  const destination = role === 'requester' ? '/app/dashboard' : role === 'reviewer' ? '/' : '/admin/users';
+  const destination = role === 'requester' ? '/app/dashboard' : role === 'reviewer' ? '/review' : '/admin/users';
   return <section className="page-wrap narrow"><span className="eyebrow">403 · ACCESS CONTROL</span><h1>This page is not available to your role.</h1><p>{message}</p><Link className="button button-secondary" to={destination}>Go to an available page</Link></section>;
 }
 

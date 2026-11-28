@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { Alert, Badge, Button, Checkbox, EmptyState, ErrorState, Field, GlassCard, LoadingState, LogViewer, LucideIcon, RiskScore, StageTracker } from '../components/ui';
+import { Alert, Badge, Button, Checkbox, ConfirmDialog, EmptyState, ErrorState, Field, GlassCard, LoadingState, LogViewer, LucideIcon, RiskScore, StageTracker } from '../components/ui';
 import { api } from '../lib/api';
 import { useSession } from '../lib/session';
-import type { AuditEvent, Finding, Plan, Roe, Run, Target } from '../lib/types';
+import type { AuditEvent, Finding, Plan, Roe, Run, ScopePolicy, Target } from '../lib/types';
+import { ReportPage } from './ReportPage';
 
 function useApi<T>(path: string) {
   const [data, setData] = useState<T | null>(null);
@@ -13,6 +14,11 @@ function useApi<T>(path: string) {
   useEffect(() => {
     let active = true;
     setLoading(true); setError('');
+    if (!path) {
+      setData(null);
+      setLoading(false);
+      return () => { active = false; };
+    }
     api.get<T>(path).then((result) => { if (active) setData(result); }).catch((caught: Error) => { if (active) setError(caught.message); }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [path, revision]);
@@ -24,7 +30,7 @@ function PageHeader({ eyebrow, title, detail, action }: { eyebrow: string; title
 }
 
 function StatusBadge({ value }: { value: string }) {
-  const tone = value === 'approved' || value === 'verified' || value === 'complete' || value === 'ownership_verified' ? 'success' : value === 'rejected' || value === 'blocked' || value === 'failed' || value === 'revoked' ? 'critical' : ['needs_review', 'review_pending', 'running', 'pending', 'submitted', 'ownership_pending'].includes(value) ? 'warning' : 'neutral';
+  const tone = value === 'approved' || value === 'verified' || value === 'complete' || value === 'ownership_verified' || value === 'valid' || value === 'passed' ? 'success' : value === 'rejected' || value === 'invalid' || value === 'blocked' || value === 'failed' || value === 'revoked' ? 'critical' : ['needs_review', 'review_pending', 'running', 'pending', 'submitted', 'ownership_pending'].includes(value) ? 'warning' : 'neutral';
   return <Badge tone={tone}>{value.replaceAll('_', ' ')}</Badge>;
 }
 
@@ -80,6 +86,7 @@ function ProgressRing({ value, max }: { value: number; max: number }) {
 
 export function DashboardPage() {
   const { user } = useSession();
+  const emailVerificationEnabled = (import.meta.env.VITE_EMAIL_VERIFICATION as string | undefined) === 'true';
   const { data, loading, error, reload } = useApi<{ runs: Run[]; reports: Array<{ id: string; run_id: string }>; targetCount: number; plan: Plan; scansUsed: number }>('/dashboard');
   const [verifyDismissed, setVerifyDismissed] = useState(() => sessionStorage.getItem('verify-banner-dismissed') === '1');
   const [verifyMessage, setVerifyMessage] = useState('');
@@ -93,7 +100,7 @@ export function DashboardPage() {
   if (loading) return <LoadingState label="Loading workspace overview" />;
   if (error) return <ErrorState message={error} onRetry={reload} />;
   const runs = data?.runs ?? [];
-  return <>{user && !user.emailVerified && !verifyDismissed && <div className="honesty-banner glass-panel" role="status"><div className="banner-content"><span className="amber-dot" aria-hidden="true" /><span><strong>Verify your email</strong> to start tests.</span>{verifyMessage && <span className="small">{verifyMessage}</span>}</div><div className="hero-actions"><Button variant="quiet" disabled={resending} onClick={() => void resendVerification()}>{resending ? 'Sending…' : 'Resend email'}</Button><button className="banner-dismiss" aria-label="Dismiss email verification reminder" onClick={() => { sessionStorage.setItem('verify-banner-dismissed', '1'); setVerifyDismissed(true); }}>Dismiss</button></div></div>}<PageHeader eyebrow="WORKSPACE / OVERVIEW" title="Dashboard" detail="Your test activity, approved scope, and recent report." action={<Link className="button button-primary" to="/app/targets/new">Start a new security test</Link>} />
+  return <>{emailVerificationEnabled && user && !user.emailVerified && !verifyDismissed && <div className="honesty-banner glass-panel" role="status"><div className="banner-content"><span className="amber-dot" aria-hidden="true" /><span><strong>Verify your email</strong> to start tests.</span>{verifyMessage && <span className="small">{verifyMessage}</span>}</div><div className="hero-actions"><Button variant="quiet" disabled={resending} onClick={() => void resendVerification()}>{resending ? 'Sending…' : 'Resend email'}</Button><button className="banner-dismiss" aria-label="Dismiss email verification reminder" onClick={() => { sessionStorage.setItem('verify-banner-dismissed', '1'); setVerifyDismissed(true); }}>Dismiss</button></div></div>}<PageHeader eyebrow="WORKSPACE / OVERVIEW" title="Dashboard" detail="Your test activity, approved scope, and recent report." action={<Link className="button button-primary" to="/app/targets/new">Start a new security test</Link>} />
     <div className="stats-grid">
       <GlassCard className="stat-card" stagger={0}>
         <div className="stat-icon-wrap"><LucideIcon name="runs" size={18} /></div>
@@ -206,12 +213,22 @@ export function TargetsPage() {
   const { data, loading, error, reload } = useApi<{ targets: Target[] }>('/targets');
   const [url, setUrl] = useState('');
   const [label, setLabel] = useState('');
+  const [verificationMethod, setVerificationMethod] = useState<'dns' | 'file' | 'meta'>('dns');
   const [message, setMessage] = useState('');
-  const [challenge, setChallenge] = useState<{ name: string; value: string } | null>(null);
+  const [challenge, setChallenge] = useState<{ method: 'dns'; name: string; value: string } | { method: 'file'; path: string; content: string } | { method: 'meta'; tag: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [deleteId, setDeleteId] = useState('');
+  const [deleting, setDeleting] = useState(false);
   async function addTarget(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setMessage(''); setBusy(true);
-    try { const result = await api.post<{ message: string; verificationRecord: { name: string; value: string } | null }>('/targets', { url, label, verificationMethod: 'dns' }); setMessage(result.message); setChallenge(result.verificationRecord); setUrl(''); setLabel(''); reload(); }
+    try {
+      const result = await api.post<{ message: string; instructions: typeof challenge }>('/targets', { url, label, verificationMethod });
+      setMessage(result.message);
+      setChallenge(result.instructions);
+      setUrl('');
+      setLabel('');
+      reload();
+    }
     catch (caught) { setMessage((caught as Error).message); }
     finally { setBusy(false); }
   }
@@ -219,9 +236,61 @@ export function TargetsPage() {
     try { const result = await api.post<{ message: string }>(`/targets/${id}/verify`, {}); setMessage(result.message); reload(); }
     catch (caught) { setMessage((caught as Error).message); }
   }
+  async function issue(id: string, method: 'dns' | 'file' | 'meta') {
+    try {
+      const result = await api.post<{ instructions: typeof challenge; message: string }>(`/targets/${id}/verification`, { method });
+      setChallenge(result.instructions);
+      setMessage(result.message);
+      reload();
+    } catch (caught) { setMessage((caught as Error).message); }
+  }
+  async function removeTarget() {
+    if (!deleteId) return;
+    setDeleting(true);
+    try { await api.delete(`/targets/${deleteId}`); setDeleteId(''); setMessage('Target deleted.'); reload(); }
+    catch (caught) { setMessage((caught as Error).message); }
+    finally { setDeleting(false); }
+  }
   return <><PageHeader eyebrow="WORKSPACE / TARGETS" title="Targets" detail="Register targets you own and prove control before requesting a test." action={<Link className="button button-secondary" to="/app/roe/new">Upload ROE</Link>} />
-    <section className="panel"><div className="panel-heading"><h2>Add a target</h2></div><p className="small">Add a website you own or are allowed to test. A DNS TXT challenge must be published before the target can be used.</p><form className="form-stack" onSubmit={addTarget}><Field label="Target URL" name="target-url" type="url" required hint="Include http:// or https://. Restricted infrastructure is blocked." value={url} onChange={(e) => setUrl(e.target.value)} /><Field label="Target label" name="target-label" required value={label} onChange={(e) => setLabel(e.target.value)} /><Button type="submit" disabled={busy}>{busy ? 'Adding…' : 'Add and verify target'}</Button></form>{message && <Alert tone={challenge ? 'neutral' : 'warning'}>{message}{challenge && <div className="challenge-record"><span>TXT name</span><code>{challenge.name}</code><span>TXT value</span><code>{challenge.value}</code></div>}</Alert>}</section>
-    <section className="section-block"><div className="section-heading"><h2>Registered targets</h2></div>{loading ? <LoadingState /> : error ? <ErrorState message={error} onRetry={reload} /> : !data?.targets.length ? <EmptyState title="No targets registered." /> : <div className="table-wrap"><table className="data-table"><thead><tr><th scope="col">Target</th><th scope="col">Verification</th><th scope="col">Status</th><th scope="col">Action</th></tr></thead><tbody>{data.targets.map((target) => <tr key={target.id}><td data-label="Target"><strong>{target.label}</strong><br /><code>{target.url}</code>{target.status === 'pending' && target.verification_token && <p className="small">Publish TXT <code>_penflowai-challenge.{new URL(target.url).hostname}</code> with value <code>{target.verification_token}</code>.</p>}</td><td data-label="Verification">{target.verification_method}</td><td data-label="Status"><StatusBadge value={target.status} /></td><td data-label="Action">{target.status === 'pending' && <Button variant="quiet" onClick={() => void verify(target.id)}>Verify DNS proof</Button>}</td></tr>)}</tbody></table></div>}</section>
+    <section className="panel">
+      <div className="panel-heading"><h2>Add a target</h2></div>
+      <p className="small">Add a website you own or are allowed to test. Choose one ownership proof method before the target can be used.</p>
+      <form className="form-stack" onSubmit={addTarget}>
+        <Field label="Target URL" name="target-url" type="url" required hint="Include http:// or https://. Restricted infrastructure is blocked." value={url} onChange={(e) => setUrl(e.target.value)} />
+        <Field label="Target label" name="target-label" required value={label} onChange={(e) => setLabel(e.target.value)} />
+        <div className="field">
+          <label htmlFor="verification-method">Ownership proof</label>
+          <select id="verification-method" value={verificationMethod} onChange={(e) => setVerificationMethod(e.target.value as 'dns' | 'file' | 'meta')}>
+            <option value="dns">DNS TXT record</option>
+            <option value="file">Well-known verification file</option>
+            <option value="meta">Homepage meta tag</option>
+          </select>
+          <p className="field-hint">The server will check for this proof. No proof is sent through the frontend.</p>
+        </div>
+        <Button type="submit" disabled={busy}>{busy ? 'Adding…' : 'Add target and issue proof'}</Button>
+      </form>
+      {message && <Alert tone={challenge ? 'neutral' : 'warning'} role="status">{message}</Alert>}
+      {challenge?.method === 'dns' && <div className="challenge-record"><span>TXT name</span><code>{challenge.name}</code><span>TXT value</span><code>{challenge.value}</code></div>}
+      {challenge?.method === 'file' && <div className="challenge-record"><span>File path</span><code>{challenge.path}</code><span>File content</span><code>{challenge.content}</code></div>}
+      {challenge?.method === 'meta' && <div className="challenge-record"><span>Add this tag inside the homepage head</span><code>{challenge.tag}</code></div>}
+    </section>
+    <section className="section-block">
+      <div className="section-heading"><h2>Registered targets</h2></div>
+      {loading ? <LoadingState /> : error ? <ErrorState message={error} onRetry={reload} /> : !data?.targets.length ? <EmptyState title="No targets registered." /> : <div className="table-wrap"><table className="data-table"><thead><tr><th scope="col">Target</th><th scope="col">Verification</th><th scope="col">Status</th><th scope="col">Action</th></tr></thead><tbody>{data.targets.map((target) => <tr key={target.id}>
+        <td data-label="Target"><strong>{target.label}</strong><br /><code>{target.url}</code></td>
+        <td data-label="Verification">{target.verification_method}</td>
+        <td data-label="Status"><StatusBadge value={target.status} /></td>
+        <td data-label="Action">
+          {target.status === 'pending' && <div className="hero-actions">
+            <Button variant="quiet" onClick={() => void verify(target.id)}>Re-check proof</Button>
+            <Button variant="quiet" onClick={() => void issue(target.id, target.verification_method === 'Well-known file' ? 'file' : target.verification_method === 'Homepage meta' ? 'meta' : 'dns')}>Refresh proof</Button>
+          </div>}
+          {target.status !== 'verified' && target.status !== 'pending' && <Button variant="danger" onClick={() => setDeleteId(target.id)}>Delete</Button>}
+          {target.status === 'verified' && <Button variant="danger" onClick={() => setDeleteId(target.id)}>Delete</Button>}
+        </td>
+      </tr>)}</tbody></table></div>}
+    </section>
+    <ConfirmDialog open={Boolean(deleteId)} title="Delete target?" description="The target and any unused ownership proof will be deleted. Targets attached to an ROE, policy, or run cannot be deleted." confirmLabel="Delete target" destructive busy={deleting} onCancel={() => setDeleteId('')} onConfirm={() => void removeTarget()} />
   </>;
 }
 
@@ -306,16 +375,26 @@ export function RoeStatusPage() {
   const { id = '' } = useParams();
   const { data, loading, error, reload } = useApi<{ roe: Roe }>(`/roe/${id}`);
   const { data: targetData } = useApi<{ targets: Target[] }>('/targets');
+  const policies = useApi<{ policies: ScopePolicy[] }>(`/roe/${id}/policies`);
   const roe = data?.roe;
   const scopeJson = roe?.scope_json ?? '[]';
   const scope = parseJsonArray(scopeJson);
   const [selectedTarget, setSelectedTarget] = useState('');
+  const [selectedPolicyId, setSelectedPolicyId] = useState('');
   const [runError, setRunError] = useState('');
   const [startingRun, setStartingRun] = useState(false);
+  const [resubmitting, setResubmitting] = useState(false);
+  const [revoking, setRevoking] = useState(false);
+  const [revokeOpen, setRevokeOpen] = useState(false);
+  const [actionMessage, setActionMessage] = useState('');
   useEffect(() => {
     if (!scope.length) setSelectedTarget('');
     else if (!scope.includes(selectedTarget)) setSelectedTarget(scope[0] ?? '');
   }, [scopeJson, selectedTarget]);
+  useEffect(() => {
+    const active = (policies.data?.policies ?? []).find((policy) => policy.status === 'active');
+    if (active && selectedPolicyId !== active.id) setSelectedPolicyId(active.id);
+  }, [policies.data, selectedPolicyId]);
   if (loading) return <LoadingState label="Loading authorization status" />;
   if (error) return <ErrorState message={error} onRetry={reload} />;
   if (!roe) return <EmptyState title="This ROE document was not found." />;
@@ -324,7 +403,8 @@ export function RoeStatusPage() {
   const roeTargetIds = parseJsonArray(roe.target_ids_json);
   const step = roeStep(status);
   const selectedTargetRecord = targetData?.targets.find((target) => roeTargetIds.includes(target.id) && target.url === selectedTarget && target.status === 'verified');
-  async function startRun() {
+  const selectedPolicyRecord = (policies.data?.policies ?? []).find((policy) => policy.id === selectedPolicyId && policy.status === 'active' && policy.target_id === selectedTargetRecord?.id);
+  async function buildPolicy() {
     if (!selectedTargetRecord) {
       setRunError('Choose a verified target attached to this ROE.');
       return;
@@ -332,8 +412,38 @@ export function RoeStatusPage() {
     setStartingRun(true);
     setRunError('');
     try {
-      const { policyId } = await api.post<{ policyId: string }>(`/roe/${roe!.id}/policy`, { targetId: selectedTargetRecord.id });
-      const result = await api.post<{ run: Run }>('/runs', { roeId: roe!.id, targetId: selectedTargetRecord.id, policyId });
+      await api.post(`/roe/${roe!.id}/policy`, { targetId: selectedTargetRecord.id });
+      setActionMessage('A draft scope policy was built. Review it and approve it before starting.');
+      policies.reload();
+    } catch (caught) {
+      setRunError((caught as Error).message);
+    } finally {
+      setStartingRun(false);
+    }
+  }
+  async function approvePolicy(policyId: string) {
+    setStartingRun(true);
+    setRunError('');
+    try {
+      await api.post(`/roe/${roe!.id}/policy/${policyId}/approve`, {});
+      setSelectedPolicyId(policyId);
+      setActionMessage('The scope policy was approved and is now active.');
+      policies.reload();
+    } catch (caught) {
+      setRunError((caught as Error).message);
+    } finally {
+      setStartingRun(false);
+    }
+  }
+  async function startRun() {
+    if (!selectedTargetRecord || !selectedPolicyRecord) {
+      setRunError('Choose a verified target and approve its active scope policy.');
+      return;
+    }
+    setStartingRun(true);
+    setRunError('');
+    try {
+      const result = await api.post<{ run: Run }>('/runs', { roeId: roe!.id, targetId: selectedTargetRecord.id, policyId: selectedPolicyRecord.id });
       window.location.assign(`/app/runs/${result.run.id}`);
     } catch (caught) {
       setRunError((caught as Error).message);
@@ -342,7 +452,45 @@ export function RoeStatusPage() {
       setStartingRun(false);
     }
   }
-  return <><PageHeader eyebrow={`WORKSPACE / ROE / ${roe.id}`} title="Authorization status" detail={roe.file_name} action={status === 'rejected' ? <Link className="button button-secondary" to="/app/roe/new">Upload a corrected document</Link> : undefined} />
+  async function resubmitRoe() {
+    setResubmitting(true);
+    setActionMessage('');
+    try {
+      await api.post<{ roe: Roe }>(`/roe/${roe!.id}/submit`, {});
+      setActionMessage('The ROE was resubmitted for validation.');
+      reload();
+    } catch (caught) {
+      setActionMessage((caught as Error).message);
+    } finally {
+      setResubmitting(false);
+    }
+  }
+  async function downloadRoe() {
+    setActionMessage('');
+    try {
+      await api.download(`/roe/${roe!.id}/download`, roe!.file_name);
+    } catch (caught) {
+      setActionMessage((caught as Error).message);
+    }
+  }
+  async function revokeRoe() {
+    setRevoking(true);
+    setActionMessage('');
+    try {
+      await api.post<{ roe: Roe }>(`/roe/${roe!.id}/revoke`, { reason: 'Revoked by the requester.' });
+      setRevokeOpen(false);
+      setActionMessage('The ROE and any active policies were revoked.');
+      reload();
+    } catch (caught) {
+      setActionMessage((caught as Error).message);
+    } finally {
+      setRevoking(false);
+    }
+  }
+  const canResubmit = status === 'rejected';
+  const canRevoke = !['revoked', 'expired'].includes(status);
+  return <><PageHeader eyebrow={`WORKSPACE / ROE / ${roe.id}`} title="Authorization status" detail={roe.file_name} action={<div className="hero-actions"><Button variant="secondary" onClick={() => void downloadRoe()}>Download document</Button>{canResubmit && <Button variant="secondary" disabled={resubmitting} onClick={() => void resubmitRoe()}>{resubmitting ? 'Resubmitting…' : 'Resubmit for validation'}</Button>}{canRevoke && <Button variant="danger" onClick={() => setRevokeOpen(true)}>Revoke ROE</Button>}</div>} />
+    {actionMessage && <Alert tone={actionMessage.toLowerCase().includes('revoked') || actionMessage.toLowerCase().includes('could') || actionMessage.toLowerCase().includes('cannot') ? 'warning' : 'success'} role="status">{actionMessage}</Alert>}
     <div className="panel"><div className="panel-heading"><h2>ROE verdict</h2><StatusBadge value={status} /></div><ol className="roe-rail">{['Submitted', 'Automated check', 'Manual review', 'Scope token'].map((label, index) => <li key={label} className={index <= step ? 'is-current' : ''}>{String(index + 1).padStart(2, '0')} · {label}</li>)}</ol>
       <p><strong>Automated decision:</strong> {roe.automated_decision}{roe.confidence !== null && <> · confidence <code>{roe.confidence.toFixed(2)}</code></>}</p>
       {reasons.length > 0 ? <><h3>{status === 'rejected' ? 'Rejection reasons' : 'Automated check reasons'}</h3><ul>{reasons.map((reason) => <li key={reason}>{reason}</li>)}</ul></> : <p className="small">No validation reasons were recorded.</p>}
@@ -351,27 +499,38 @@ export function RoeStatusPage() {
     <section className="panel"><div className="panel-heading"><h2>Approved scope</h2></div>{scope.length ? <ul className="scope-list">{scope.map((target) => <li key={target}><code>{target}</code></li>)}</ul> : <p className="small">No target scope is attached.</p>}
       {roe.scope_token ? <div className="scope-token" style={{ marginTop: 18 }}><strong>Scope token issued</strong><p className="small">Issued {roe.scope_token_issued_at ? new Date(roe.scope_token_issued_at).toLocaleString() : ''}. The displayed value is a stored token hash.</p><code>{roe.scope_token}</code></div> : <div className="scope-none" style={{ marginTop: 18 }}><strong>No token issued</strong><p className="small" style={{ margin: '5px 0 0' }}>No security test can start until this ROE is approved and a scope token is issued.</p></div>}
       {runError && <Alert tone="danger" role="alert">{runError}</Alert>}
-      <div className="section-block"><h3>Start security test</h3><p className="small">A strict policy is built from this approved ROE before a run can start.</p><label className="field"><span>Target</span><select value={selectedTarget} onChange={(event) => { setSelectedTarget(event.target.value); setRunError(''); }}>{scope.map((target) => <option key={target} value={target}>{target}</option>)}</select></label><Button disabled={!roe.scope_token || !selectedTargetRecord || status !== 'approved' || startingRun} aria-describedby="roe-start-reason" onClick={() => void startRun()}>{startingRun ? 'Building policy…' : 'Start security test'}</Button><span id="roe-start-reason" className="sr-only">{!roe.scope_token || status !== 'approved' ? 'Disabled because this ROE is not approved.' : !selectedTargetRecord ? 'Choose a verified target included in this ROE.' : 'An approved ROE and exact target policy are required.'}</span></div>
+      <div className="section-block"><h3>Scope policy</h3><p className="small">Build a draft from the approved ROE, review the exact restrictions, then approve it before a run can start.</p><label className="field"><span>Target</span><select value={selectedTarget} onChange={(event) => { setSelectedTarget(event.target.value); setSelectedPolicyId(''); setRunError(''); }}>{scope.map((target) => <option key={target} value={target}>{target}</option>)}</select></label>
+        {policies.loading ? <LoadingState label="Loading scope policies" /> : policies.error ? <ErrorState message={policies.error} onRetry={policies.reload} /> : (policies.data?.policies ?? []).length === 0 ? <EmptyState title="No scope policies yet." /> : <div className="table-wrap"><table className="data-table"><thead><tr><th scope="col">Version</th><th scope="col">Status</th><th scope="col">Tools</th><th scope="col">Window</th><th scope="col">Hash</th><th scope="col">Action</th></tr></thead><tbody>{(policies.data?.policies ?? []).map((policy) => <tr key={policy.id}><td data-label="Version">v{policy.version}</td><td data-label="Status"><StatusBadge value={policy.status} /></td><td data-label="Tools"><code>{(policy.policy_json.selected_tools ?? []).join(', ')}</code></td><td data-label="Window"><code>{policy.policy_json.time_window?.start ?? '—'} → {policy.policy_json.time_window?.end ?? '—'}</code></td><td data-label="Hash"><code>{policy.policy_hash.slice(0, 12)}…</code></td><td data-label="Action">{policy.status === 'draft' ? <Button variant="quiet" disabled={startingRun} onClick={() => void approvePolicy(policy.id)}>Approve policy</Button> : policy.status === 'active' ? <Badge tone="success">Approved</Badge> : <Badge tone="critical">Revoked</Badge>}</td></tr>)}</tbody></table></div>}
+        <div className="hero-actions" style={{ marginTop: 14 }}><Button variant="secondary" disabled={!roe.scope_token || !selectedTargetRecord || status !== 'approved' || startingRun} onClick={() => void buildPolicy()}>{startingRun ? 'Working…' : 'Build draft policy'}</Button></div>
+      </div>
+      <div className="section-block"><h3>Start security test</h3><p className="small">A run can start only with an active policy that matches this ROE and target.</p><Button disabled={!selectedPolicyRecord || status !== 'approved' || startingRun} aria-describedby="roe-start-reason" onClick={() => void startRun()}>{startingRun ? 'Starting…' : 'Start security test'}</Button><span id="roe-start-reason" className="sr-only">{!selectedPolicyRecord ? 'Approve an active scope policy for the selected target.' : ''}</span></div>
     </section>
+    <ConfirmDialog open={revokeOpen} title="Revoke this ROE?" description="Revocation stops this ROE and revokes its active scope policies. This action cannot be undone." confirmLabel="Revoke ROE" destructive busy={revoking} onCancel={() => setRevokeOpen(false)} onConfirm={() => void revokeRoe()} />
   </>;
 }
 
 export function RunsPage() {
   const { data, loading, error, reload } = useApi<{ runs: Run[] }>('/runs');
-  return <><PageHeader eyebrow="WORKSPACE / ACTIVITY" title="Test runs" detail="Run status and approved scope. Execution is simulated in this build." action={<Link className="button button-primary" to="/app/targets/new">Start a new security test</Link>} />{loading ? <LoadingState /> : error ? <ErrorState message={error} onRetry={reload} /> : !data?.runs.length ? <EmptyState title="No test runs yet. Start your first security test." /> : <div className="table-wrap"><table className="data-table"><thead><tr><th scope="col">Run</th><th scope="col">Status</th><th scope="col">Stage</th><th scope="col">Started</th><th scope="col">Scope</th></tr></thead><tbody>{data.runs.map((run) => <tr key={run.id}><td data-label="Run"><Link to={`/app/runs/${run.id}`}><code>{run.id}</code></Link></td><td data-label="Status"><StatusBadge value={run.status} /></td><td data-label="Stage">{run.stage}</td><td data-label="Started">{new Date(run.started_at).toLocaleString()}</td><td data-label="Scope"><code>{parseJsonArray(run.scope_json).join(', ')}</code></td></tr>)}</tbody></table></div>}</>;
+  return <><PageHeader eyebrow="WORKSPACE / ACTIVITY" title="Test runs" detail="Run status and approved scope." action={<Link className="button button-primary" to="/app/targets/new">Start a new security test</Link>} />{loading ? <LoadingState /> : error ? <ErrorState message={error} onRetry={reload} /> : !data?.runs.length ? <EmptyState title="No test runs yet. Start your first security test." /> : <div className="table-wrap"><table className="data-table"><thead><tr><th scope="col">Run</th><th scope="col">Status</th><th scope="col">Stage</th><th scope="col">Started</th><th scope="col">Scope</th></tr></thead><tbody>{data.runs.map((run) => <tr key={run.id}><td data-label="Run"><Link to={`/app/runs/${run.id}`}><code>{run.id}</code></Link></td><td data-label="Status"><StatusBadge value={run.status} /></td><td data-label="Stage">{run.stage}</td><td data-label="Started">{new Date(run.started_at).toLocaleString()}</td><td data-label="Scope"><code>{parseJsonArray(run.scope_json).join(', ')}</code></td></tr>)}</tbody></table></div>}</>;
 }
 
 export function RunMonitorPage() {
   const { id = '' } = useParams();
-  const navigate = useNavigate();
-  const { data, loading, error, reload } = useApi<{ run: Run; roe: Roe; events: AuditEvent[]; simulated: boolean }>(`/runs/${id}`);
+  const { data, loading, error, reload } = useApi<{ run: Run; roe: Roe; events: AuditEvent[] }>(`/runs/${id}`);
+  const scopeAudit = useApi<{ events: Array<{ id: string; tool: string; args_json: Record<string, unknown>; decision: 'allowed' | 'blocked'; reason: string; created_at: string }> }>(`/runs/${id}/audit`);
   const [clock, setClock] = useState(Date.now());
   const [visibleEvents, setVisibleEvents] = useState(0);
   const [actionError, setActionError] = useState('');
+  const [cancelOpen, setCancelOpen] = useState(false);
   useEffect(() => {
     const timer = window.setInterval(() => setClock(Date.now()), 900);
     return () => window.clearInterval(timer);
   }, []);
+  useEffect(() => {
+    if (!['queued', 'running'].includes(data?.run.status ?? '')) return;
+    const timer = window.setInterval(() => reload(), 3000);
+    return () => window.clearInterval(timer);
+  }, [data?.run.status]);
   useEffect(() => {
     if (!data?.events.length) return;
     setVisibleEvents((count) => Math.min(data.events.length, Math.max(count, 1)));
@@ -386,59 +545,62 @@ export function RunMonitorPage() {
   if (!run || !roe) return <EmptyState title="This test run was not found." />;
   const elapsed = Math.max(0, Math.floor((clock - new Date(run.started_at).getTime()) / 1000));
   const scope = parseJsonArray(run.scope_json);
-  async function startAgain() {
-    if (!run!.target_id) {
-      setActionError('This older run has no bound target. Start a new run from its approved ROE.');
-      return;
-    }
-    try {
-      const { policyId } = await api.post<{ policyId: string }>(`/roe/${roe!.id}/policy`, { targetId: run!.target_id });
-      const result = await api.post<{ run: Run }>('/runs', { roeId: run!.roe_id, targetId: run!.target_id, policyId });
-      navigate(`/app/runs/${result.run.id}`);
-    }
-    catch (caught) { setActionError((caught as Error).message); }
-  }
   async function stopRun() {
-    try { await api.post(`/runs/${run!.id}/stop`, {}); reload(); }
+    try { await api.post(`/runs/${run!.id}/stop`, {}); setCancelOpen(false); reload(); }
     catch (caught) { setActionError((caught as Error).message); }
   }
-  return <><PageHeader eyebrow={`WORKSPACE / RUNS / ${run.id}`} title="Run monitor" detail={<span>Simulated live view — engine not connected. <code>{run.id}</code></span>} action={run.status === 'running' ? <Button variant="danger" onClick={() => void stopRun()}>Stop test</Button> : <Link className="button button-secondary" to={`/app/findings/${run.id}`}>View findings</Link>} />
+  return <><PageHeader eyebrow={`WORKSPACE / RUNS / ${run.id}`} title="Run monitor" detail={<span>Live engine status · <code>{run.id}</code></span>} action={['queued', 'running'].includes(run.status) ? <Button variant="danger" onClick={() => setCancelOpen(true)}>Cancel run</Button> : <Link className="button button-secondary" to={`/app/findings/${run.id}`}>View findings</Link>} />
     {actionError && <Alert tone="danger" role="alert">{actionError}</Alert>}
-    <section className="panel"><div className="panel-heading"><h2>Run state</h2><StatusBadge value={run.status} /></div><div className="stats-grid"><div className="stat"><span>Current stage</span><strong>{run.stage}</strong></div><div className="stat"><span>Elapsed</span><strong>{Math.floor(elapsed / 60)}m {elapsed % 60}s</strong></div><div className="stat"><span>Started</span><strong style={{ fontSize: 16 }}>{new Date(run.started_at).toLocaleTimeString()}</strong></div><div className="stat"><span>Engine</span><strong style={{ fontSize: 16 }}>Not connected</strong></div></div><div style={{ marginTop: 20 }}><StageTracker current={run.stage} /></div></section>
-    <section className="panel"><div className="panel-heading"><h2>Approved scope summary</h2></div><ul className="scope-list">{scope.map((target) => <li key={target}><code>{target}</code></li>)}</ul>{roe.scope_token ? <p className="small" style={{ marginTop: 12 }}>Scope token issued · hash <code>{roe.scope_token.slice(0, 20)}…</code></p> : <div className="scope-none"><strong>No token issued</strong><p>The test cannot start until an administrator approves this scope.</p></div>}<Button disabled={!roe.scope_token || !run.target_id || run.status === 'running' || run.status === 'complete'} aria-describedby="start-disabled-reason" onClick={() => void startAgain()}>{run.status === 'running' ? 'Test in progress' : 'Start security test'}</Button><span id="start-disabled-reason" className="sr-only">{!roe.scope_token ? 'An approved ROE and scope token are required.' : run.status === 'complete' ? 'This run is already complete.' : run.status === 'running' ? 'A run is already in progress.' : ''}</span></section>
-    <section className="section-block"><div className="section-heading"><div><span className="section-kicker">AUDIT TRAIL</span><h2>Action log</h2></div><Link to={`/app/findings/${run.id}`}>Findings</Link></div><LogViewer events={(data?.events ?? []).slice(0, visibleEvents)} /></section>
+    <section className="panel"><div className="panel-heading"><h2>Run state</h2><StatusBadge value={run.status} /></div><div className="stats-grid"><div className="stat"><span>Current stage</span><strong>{run.stage}</strong></div><div className="stat"><span>Elapsed</span><strong>{Math.floor(elapsed / 60)}m {elapsed % 60}s</strong></div><div className="stat"><span>Started</span><strong style={{ fontSize: 16 }}>{new Date(run.started_at).toLocaleTimeString()}</strong></div><div className="stat"><span>Engine</span><strong style={{ fontSize: 16 }}>{run.status === 'queued' ? 'Waiting' : run.status === 'running' ? 'Running' : 'Stopped'}</strong></div></div><div style={{ marginTop: 20 }}><StageTracker current={run.stage} /></div></section>
+    <section className="panel"><div className="panel-heading"><h2>Approved scope summary</h2></div><ul className="scope-list">{scope.map((target) => <li key={target}><code>{target}</code></li>)}</ul>{roe.scope_token ? <p className="small" style={{ marginTop: 12 }}>Scope token issued · hash <code>{roe.scope_token.slice(0, 20)}…</code></p> : <div className="scope-none"><strong>No token issued</strong><p>The test cannot start until an administrator approves this scope.</p></div>}</section>
+    <section className="section-block"><div className="section-heading"><div><span className="section-kicker">AUDIT TRAIL</span><h2>Scope Guard tool calls</h2></div><Link to={`/app/findings/${run.id}`}>Findings</Link></div>{scopeAudit.loading ? <LoadingState /> : scopeAudit.error ? <ErrorState message={scopeAudit.error} onRetry={scopeAudit.reload} /> : scopeAudit.data?.events.length ? <div className="table-wrap"><table className="data-table"><thead><tr><th>Tool</th><th>Decision</th><th>Reason</th><th>Time</th></tr></thead><tbody>{scopeAudit.data.events.map((event) => <tr key={event.id}><td><code>{event.tool}</code></td><td><StatusBadge value={event.decision} /></td><td>{event.reason}</td><td>{new Date(event.created_at).toLocaleString()}</td></tr>)}</tbody></table></div> : <EmptyState title="No tool-call audit records yet." />}</section>
+    <section className="section-block"><div className="section-heading"><div><span className="section-kicker">AUDIT TRAIL</span><h2>Action log</h2></div></div><LogViewer events={(data?.events ?? []).slice(0, visibleEvents)} /></section>
+    <ConfirmDialog open={cancelOpen} title="Cancel this run?" description="This stops the engine process and marks the run cancelled. Findings already stored remain available." confirmLabel="Cancel run" destructive busy={false} onCancel={() => setCancelOpen(false)} onConfirm={() => void stopRun()} />
   </>;
 }
 
 export function FindingsPage() {
   const { runId = '' } = useParams();
-  const { data, loading, error, reload } = useApi<{ findings: Finding[] }>(`/runs/${runId}/findings`);
-  return <><PageHeader eyebrow={`WORKSPACE / FINDINGS / ${runId}`} title="Findings" detail="Severity is paired with evidence and a business and threat-intelligence rationale." action={<Link className="button button-secondary" to={`/app/runs/${runId}`}>Back to run monitor</Link>} />{loading ? <LoadingState /> : error ? <ErrorState message={error} onRetry={reload} /> : !data?.findings.length ? <EmptyState title="No findings for this run." /> : <div className="table-wrap"><table className="data-table"><thead><tr><th scope="col">Severity / finding</th><th scope="col">Component</th><th scope="col">Risk score</th><th scope="col">Threat signal</th></tr></thead><tbody>{data.findings.map((finding) => <tr key={finding.id}><td data-label="Finding"><Badge tone={finding.severity === 'critical' ? 'critical' : finding.severity === 'high' ? 'high' : finding.severity === 'medium' ? 'medium' : 'low'}>{finding.severity}</Badge><strong style={{ display: 'block', marginTop: 8 }}>{finding.title}</strong><details className="finding-details"><summary>Evidence and score rationale</summary><p>{finding.plain_language}</p><p><strong>Why this score:</strong> {finding.score_rationale}</p><p><strong>Evidence:</strong> {finding.evidence}</p>{finding.cve_id && <p><strong>CVE:</strong> <code>{finding.cve_id}</code></p>}</details></td><td data-label="Component"><code>{finding.component}</code></td><td data-label="Risk score"><RiskScore score={finding.risk_score} /></td><td data-label="Threat signal">{finding.actively_exploited ? <Badge tone="critical">KEV · Actively exploited</Badge> : <Badge>Not flagged KEV</Badge>}</td></tr>)}</tbody></table></div>}</>;
+  const { data: runsData, loading: runsLoading, error: runsError, reload: reloadRuns } = useApi<{ runs: Run[] }>('/runs');
+  const [selectedRunId, setSelectedRunId] = useState(runId);
+  const [statusFilter, setStatusFilter] = useState<'all' | Run['status']>('all');
+  const [severityFilter, setSeverityFilter] = useState<'all' | Finding['severity']>('all');
+  const [toolFilter, setToolFilter] = useState('all');
+  useEffect(() => setSelectedRunId(runId), [runId]);
+  const matchingRuns = (runsData?.runs ?? []).filter((run) => statusFilter === 'all' || run.status === statusFilter);
+  const activeRun = matchingRuns.find((run) => run.id === selectedRunId) ?? matchingRuns[0];
+  const activeRunId = activeRun?.id ?? '';
+  const { data, loading, error, reload } = useApi<{ findings: Finding[] }>(activeRunId ? `/runs/${encodeURIComponent(activeRunId)}/findings` : '');
+  const tools = [...new Set((data?.findings ?? []).map((finding) => finding.type))].sort();
+  const findings = (data?.findings ?? []).filter((finding) =>
+    (severityFilter === 'all' || finding.severity === severityFilter)
+    && (toolFilter === 'all' || finding.type === toolFilter),
+  );
+  const statuses: Run['status'][] = ['queued', 'running', 'complete', 'failed', 'cancelled', 'stopped'];
+
+  if (runsLoading) return <LoadingState label="Loading your runs" />;
+  if (runsError) return <ErrorState message={runsError} onRetry={reloadRuns} />;
+  return <><PageHeader eyebrow="WORKSPACE / FINDINGS" title="Findings" detail="Filter findings by run status, run, severity, or tool. Finding content is shown as plain text." action={activeRun ? <Link className="button button-secondary" to={`/app/runs/${activeRun.id}`}>Back to run monitor</Link> : undefined} />
+    <section className="panel" aria-label="Finding filters">
+      <div className="review-filter-grid">
+        <label className="field"><span>Run status</span><select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as 'all' | Run['status'])}><option value="all">All statuses</option>{statuses.filter((status) => runsData?.runs.some((run) => run.status === status)).map((status) => <option key={status} value={status}>{status}</option>)}</select></label>
+        <label className="field"><span>Run</span><select aria-label="Filter by run" value={activeRunId} onChange={(event) => setSelectedRunId(event.target.value)} disabled={!matchingRuns.length}><option value="">Select a run</option>{matchingRuns.map((run) => <option key={run.id} value={run.id}>{run.id} · {run.status}</option>)}</select></label>
+        <label className="field"><span>Severity</span><select value={severityFilter} onChange={(event) => setSeverityFilter(event.target.value as 'all' | Finding['severity'])}><option value="all">All severities</option>{(['critical', 'high', 'medium', 'low', 'info'] as Finding['severity'][]).map((severity) => <option key={severity} value={severity}>{severity}</option>)}</select></label>
+        <label className="field"><span>Tool</span><select value={toolFilter} onChange={(event) => setToolFilter(event.target.value)}><option value="all">All tools</option>{tools.map((tool) => <option key={tool} value={tool}>{tool}</option>)}</select></label>
+      </div>
+    </section>
+    {!matchingRuns.length ? <EmptyState title="No runs match this status." /> : loading ? <LoadingState label="Loading findings" /> : error ? <ErrorState message={error} onRetry={reload} /> : !data?.findings.length ? <EmptyState title="No findings for this run." /> : !findings.length ? <EmptyState title="No findings match these filters." /> : <div className="table-wrap"><table className="data-table"><thead><tr><th scope="col">Severity / finding</th><th scope="col">Tool / component</th><th scope="col">Risk score</th><th scope="col">Threat signal</th></tr></thead><tbody>{findings.map((finding) => <tr key={finding.id}><td data-label="Finding"><Badge tone={finding.severity === 'critical' ? 'critical' : finding.severity === 'high' ? 'high' : finding.severity === 'medium' ? 'medium' : 'low'}>{finding.severity}</Badge><strong style={{ display: 'block', marginTop: 8 }}>{finding.title}</strong><details className="finding-details"><summary>Finding details, evidence, and score rationale</summary><p>{finding.plain_language}</p><p><strong>Why this score:</strong> {finding.score_rationale}</p><p><strong>Evidence:</strong> {finding.evidence}</p>{finding.cve_id && <p><strong>CVE:</strong> <code>{finding.cve_id}</code></p>}</details></td><td data-label="Tool / component"><code>{finding.type}</code><br /><code>{finding.component}</code></td><td data-label="Risk score"><RiskScore score={finding.risk_score} /></td><td data-label="Threat signal">{finding.actively_exploited ? <Badge tone="critical">KEV · Actively exploited</Badge> : <Badge>Not flagged KEV</Badge>}</td></tr>)}</tbody></table></div>}
+  </>;
 }
 
 export function ReportsPage() {
   const { data, loading, error, reload } = useApi<{ reports: Array<{ id: string; run_id: string; generated_at: string }> }>('/reports');
-  return <><PageHeader eyebrow="WORKSPACE / REPORTS" title="Reports" detail="Report text is generated from seeded data in this build; the report engine writes structured files (report.json + report.html) that the backend does not serve yet." action={<Link className="button button-secondary" to="/app/reports/engine">Open engine report</Link>} />{loading ? <LoadingState /> : error ? <ErrorState message={error} onRetry={reload} /> : !data?.reports.length ? <EmptyState title="No reports yet." /> : <ul className="inline-list">{data.reports.map((report) => <li key={report.id}><Link to={`/app/reports/${report.id}`}><code>{report.id}</code> · {report.run_id}</Link><span className="small">{new Date(report.generated_at).toLocaleDateString()}</span></li>)}</ul>}</>;
-}
-
-function renderMarkdown(markdown: string) {
-  return markdown.split('\n').map((line, index) => {
-    if (!line.trim()) return null;
-    if (line.startsWith('# ')) return <h1 key={index}>{line.slice(2)}</h1>;
-    if (line.startsWith('## ')) return <h2 key={index}>{line.slice(3)}</h2>;
-    if (line.startsWith('- ')) return <p key={index}>• {line.slice(2)}</p>;
-    if (/^\d+\. /.test(line)) return <p key={index}>{line}</p>;
-    return <p key={index}>{line}</p>;
-  });
+  return <><PageHeader eyebrow="WORKSPACE / REPORTS" title="Reports" detail="Reports saved for your completed runs. Open a report to view its structured findings and download formats." />{loading ? <LoadingState /> : error ? <ErrorState message={error} onRetry={reload} /> : !data?.reports.length ? <EmptyState title="No reports yet." /> : <ul className="inline-list">{data.reports.map((report) => <li key={report.id}><Link to={`/app/reports/${report.id}`}>Open report for run <code>{report.run_id}</code></Link><span className="small">{new Date(report.generated_at).toLocaleString()}</span></li>)}</ul>}</>;
 }
 
 export function ReportViewPage() {
   const { id = '' } = useParams();
-  const { data, loading, error, reload } = useApi<{ report: { id: string; run_id: string; markdown: string; generated_at: string } }>(`/reports/${id}`);
-  if (loading) return <LoadingState label="Loading report" />;
-  if (error) return <ErrorState message={error} onRetry={reload} />;
-  if (!data?.report) return <EmptyState title="This report was not found." />;
-  return <><PageHeader eyebrow={`WORKSPACE / REPORTS / ${id}`} title="Security test report" detail={`Run ${data.report.run_id} · ${new Date(data.report.generated_at).toLocaleString()}`} action={<button className="button button-secondary" onClick={() => window.print()}>Print / save as PDF</button>} /><article className="panel report-content">{renderMarkdown(data.report.markdown)}<p className="small">AI-assisted content may be incomplete or incorrect. Review evidence before acting. This report is seeded and illustrative.</p></article><p><a href={`/api/reports/${id}`} download={`${id}.json`}>Download report data (JSON)</a></p></>;
+  return <ReportPage reportId={id} />;
 }
 
 export function BillingPage() {
@@ -451,7 +613,7 @@ export function BillingPage() {
   if (loading) return <LoadingState label="Loading billing status" />;
   if (error) return <ErrorState message={error} onRetry={reload} />;
   return <><PageHeader eyebrow="WORKSPACE / BILLING" title="Billing" detail="Early access plan and usage. Billing is not live; no payment method is collected." action={<Link className="button button-secondary" to="/pricing">View launch plans</Link>} />
-    <section className="panel"><div className="panel-heading"><h2>Current plan · {data?.plan.name}</h2><Badge tone="warning">Launch plan</Badge></div><div className="usage-row"><span>Scans used</span><div className="usage-track" aria-label={`${data?.scansUsed ?? 0} of ${data?.plan.scans ?? 0} scans used`}><span style={{ width: `${Math.min(100, (data?.scansUsed ?? 0) / Math.max(1, data?.plan.scans ?? 1) * 100)}%` }} /></div><span>{data?.scansUsed ?? 0} / {data?.plan.scans ?? 0}</span></div><p className="small">Usage counts are seeded demo data; no scan engine is connected.</p></section>
+    <section className="panel"><div className="panel-heading"><h2>Current plan · {data?.plan.name}</h2><Badge tone="warning">Launch plan</Badge></div><div className="usage-row"><span>Scans used</span><div className="usage-track" aria-label={`${data?.scansUsed ?? 0} of ${data?.plan.scans ?? 0} scans used`}><span style={{ width: `${Math.min(100, (data?.scansUsed ?? 0) / Math.max(1, data?.plan.scans ?? 1) * 100)}%` }} /></div><span>{data?.scansUsed ?? 0} / {data?.plan.scans ?? 0}</span></div><p className="small">Usage counts are based on your recorded runs.</p></section>
     <section className="panel"><div className="panel-heading"><h2>Invoices</h2></div>{data?.invoices.length ? <p>Invoice records available.</p> : <EmptyState title="No invoices — billing is not live." />}</section>
     <section className="panel"><div className="panel-heading"><h2>Plan requests</h2></div>{data?.planRequests.length ? <ul className="inline-list">{data.planRequests.map((request) => <li key={request.id}><span>{request.plan_id} · <StatusBadge value={request.status} /></span>{request.status === 'pending_activation' && <Button variant="quiet" onClick={() => void cancel(request.id)}>Cancel plan request</Button>}</li>)}</ul> : <EmptyState title="No pending plan requests." />}{message && <Alert>{message}</Alert>}</section>
   </>;
@@ -480,39 +642,408 @@ export function SettingsPage() {
 }
 
 export function ReviewQueuePage() {
-  const { data, loading, error, reload } = useApi<{ queue: Array<Roe & { owner_name: string; owner_email: string }> }>('/review');
+  type ReviewItem = Roe & { owner_id: string; owner_name: string; owner_email: string };
+  const { user } = useSession();
+  const { data, loading, error, reload } = useApi<{ queue: ReviewItem[] }>('/review');
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [messages, setMessages] = useState<Record<string, string>>({});
+  const [notice, setNotice] = useState('');
+  const [search, setSearch] = useState('');
+  const [validationFilter, setValidationFilter] = useState('all');
   const [busy, setBusy] = useState('');
-  async function decide(id: string, decision: 'approve' | 'reject') {
-    const note = notes[id]?.trim() ?? '';
-    if (!note) { setMessages((current) => ({ ...current, [id]: 'Provide a reason before submitting this decision.' })); return; }
-    setBusy(id); setMessages((current) => ({ ...current, [id]: '' }));
-    try { await api.post(`/review/${id}`, { decision, reason: note }); setMessages((current) => ({ ...current, [id]: `Decision recorded: ${decision}.` })); reload(); }
-    catch (caught) { setMessages((current) => ({ ...current, [id]: (caught as Error).message })); }
+  const [rejecting, setRejecting] = useState<ReviewItem | null>(null);
+  const queue = (data?.queue ?? []).filter((roe) => roe.owner_id !== user?.id);
+  const validationOptions = [...new Set(queue.map((roe) => roe.automated_decision))].sort();
+  const query = search.trim().toLowerCase();
+  const filteredQueue = queue.filter((roe) =>
+    (validationFilter === 'all' || roe.automated_decision === validationFilter)
+    && (!query || [roe.file_name, roe.owner_name, roe.owner_email, roe.id].some((value) => value.toLowerCase().includes(query))),
+  );
+
+  async function decide(roe: ReviewItem, decision: 'approve' | 'reject') {
+    const note = notes[roe.id]?.trim() ?? '';
+    if (!note) {
+      setMessages((current) => ({ ...current, [roe.id]: 'Provide a reason before submitting this decision.' }));
+      setRejecting(null);
+      return;
+    }
+    setBusy(roe.id); setMessages((current) => ({ ...current, [roe.id]: '' })); setNotice('');
+    try {
+      await api.post(`/review/${encodeURIComponent(roe.id)}`, { decision, reason: note });
+      setNotice(`${roe.file_name}: ${decision} recorded.`);
+      setNotes((current) => ({ ...current, [roe.id]: '' }));
+      setRejecting(null);
+      reload();
+    }
+    catch (caught) { setMessages((current) => ({ ...current, [roe.id]: (caught as Error).message })); }
     finally { setBusy(''); }
   }
-  return <><PageHeader eyebrow="STAFF / ROE REVIEW" title="Review queue" detail="Review ownership-verified authorization documents. Every decision is recorded in the audit log." />{loading ? <LoadingState /> : error ? <ErrorState message={error} onRetry={reload} /> : !data?.queue.length ? <EmptyState title="No documents need review." /> : data.queue.map((roe) => <article className="panel" key={roe.id}><div className="panel-heading"><div><h2>{roe.file_name}</h2><p className="small">{roe.owner_name} · {roe.owner_email} · <code>{roe.id}</code></p></div><Badge tone="warning">Confidence {roe.confidence?.toFixed(2)}</Badge></div><h3>Validation and review context</h3><ul>{parseJsonArray(roe.reasons_json).map((reason) => <li key={reason}>{reason}</li>)}</ul><p><strong>Accepted attestation:</strong> The requester confirms ownership or written permission and that the document is genuine and unaltered.</p><label className="field"><span>Reviewer reason <span className="required-word">required for every decision</span></span><textarea value={notes[roe.id] ?? ''} onChange={(event) => setNotes((current) => ({ ...current, [roe.id]: event.target.value }))} /></label>{messages[roe.id] && <Alert tone={messages[roe.id].startsWith('Decision') ? 'success' : 'danger'} role={messages[roe.id].startsWith('Decision') ? 'status' : 'alert'}>{messages[roe.id]}</Alert>}<div className="hero-actions"><Button disabled={busy === roe.id} onClick={() => void decide(roe.id, 'approve')}>Approve</Button><Button variant="danger" disabled={busy === roe.id} onClick={() => void decide(roe.id, 'reject')}>Reject</Button></div></article>)}</>;
+  function requestDecision(roe: ReviewItem, decision: 'approve' | 'reject') {
+    if (!notes[roe.id]?.trim()) {
+      setMessages((current) => ({ ...current, [roe.id]: 'Provide a reason before submitting this decision.' }));
+      return;
+    }
+    if (decision === 'reject') setRejecting(roe);
+    else void decide(roe, decision);
+  }
+
+  return <>
+    <PageHeader eyebrow="STAFF / ROE REVIEW" title="Review queue" detail="Review ownership-verified authorization documents and the automated validator output." />
+    <section className="panel" aria-label="Review queue filters">
+      <div className="form-grid">
+        <label className="field"><span>Search by file, uploader, or ROE ID</span><input type="search" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
+        <label className="field"><span>Validator result</span><select value={validationFilter} onChange={(event) => setValidationFilter(event.target.value)}><option value="all">All results</option>{validationOptions.map((value) => <option key={value} value={value}>{value.replaceAll('_', ' ')}</option>)}</select></label>
+      </div>
+    </section>
+    {notice && <Alert tone="success" role="status">{notice}</Alert>}
+    <p className="small">Uploader email notifications are not currently available for review decisions.</p>
+    {loading ? <LoadingState label="Loading review queue" /> : error ? <ErrorState message={error} onRetry={reload} /> : !queue.length ? <EmptyState title="No documents need review." /> : !filteredQueue.length ? <EmptyState title="No review items match these filters." /> : filteredQueue.map((roe) => {
+      const reasons = parseJsonArray(roe.reasons_json);
+      const targets = parseJsonArray(roe.target_ids_json);
+      const reasonId = `review-reason-${roe.id}`;
+      return <article className="panel" key={roe.id}>
+        <div className="panel-heading">
+          <div><h2>{roe.file_name}</h2><p className="small">{roe.owner_name} · {roe.owner_email} · <code>{roe.id}</code></p></div>
+          <StatusBadge value={roe.status} />
+        </div>
+        <div className="review-validator-summary">
+          <p><strong>Automated validator:</strong> <StatusBadge value={roe.automated_decision} /></p>
+          <p><strong>Confidence:</strong> {roe.confidence === null ? 'Not provided' : roe.confidence.toFixed(2)}</p>
+        </div>
+        <details className="review-dossier">
+          <summary>View ROE details and validator output</summary>
+          <section>
+            <h3>Automated validation output</h3>
+            <p><strong>Result:</strong> {roe.automated_decision.replaceAll('_', ' ')}</p>
+            <p><strong>Confidence:</strong> {roe.confidence === null ? 'Not provided' : roe.confidence.toFixed(2)}</p>
+            <h4>Validator reasons</h4>
+            {reasons.length ? <ul>{reasons.map((reason, index) => <li key={`${index}-${reason}`}>{reason}</li>)}</ul> : <p className="small">No validator reasons were recorded.</p>}
+            <h3>Submitted ROE details</h3>
+            <p><strong>File:</strong> {roe.file_name}</p>
+            <p><strong>Targets:</strong></p>
+            {targets.length ? <ul>{targets.map((target, index) => <li key={`${index}-${target}`}><code>{target}</code></li>)}</ul> : <p className="small">No target IDs were recorded.</p>}
+            <p><strong>Submitted scope:</strong></p>
+            <pre className="roe-scope-text">{roe.scope_json || 'No scope details were recorded.'}</pre>
+            <p><strong>Requester attestation:</strong> The requester confirms ownership or written permission and that the document is genuine and unaltered.</p>
+          </section>
+        </details>
+        <label className="field" htmlFor={reasonId}><span>Reviewer reason <span className="required-word">required for every decision</span></span>
+          <textarea id={reasonId} maxLength={2000} value={notes[roe.id] ?? ''} aria-describedby={`${reasonId}-count`} onChange={(event) => setNotes((current) => ({ ...current, [roe.id]: event.target.value }))} />
+        </label>
+        <p id={`${reasonId}-count`} className="small">{(notes[roe.id] ?? '').length} / 2000 characters</p>
+        {messages[roe.id] && <Alert tone="danger" role="alert">{messages[roe.id]}</Alert>}
+        <div className="hero-actions">
+          <Button disabled={Boolean(busy)} onClick={() => requestDecision(roe, 'approve')}>Approve</Button>
+          <Button variant="danger" disabled={Boolean(busy)} onClick={() => requestDecision(roe, 'reject')}>Reject</Button>
+        </div>
+      </article>;
+    })}
+    <ConfirmDialog
+      open={Boolean(rejecting)}
+      title="Reject this ROE?"
+      description={rejecting ? `Reject ${rejecting.file_name}? The requester can resubmit after addressing your reason: ${notes[rejecting.id]?.trim() ?? ''}` : ''}
+      confirmLabel="Reject ROE"
+      destructive
+      busy={Boolean(busy)}
+      onCancel={() => setRejecting(null)}
+      onConfirm={() => { if (rejecting) void decide(rejecting, 'reject'); }}
+    />
+  </>;
 }
 
-export function AdminPage({ kind }: { kind: 'users' | 'tools' | 'models' | 'audit-log' }) {
-  const endpoint = kind === 'audit-log' ? '/admin/audit-log' : `/admin/${kind}`;
+export function AdminPage({ kind }: { kind: 'users' | 'tools' | 'models' | 'audit-log' | 'plan-requests' | 'scope-policies' | 'roes' }) {
+  const endpoint = kind === 'audit-log' ? '/admin/audit-log' : kind === 'plan-requests' ? '/admin/plan-requests' : `/admin/${kind}`;
   const { data, loading, error, reload } = useApi<Record<string, Array<Record<string, unknown>>>>(endpoint);
-  const [blockedOnly, setBlockedOnly] = useState(false);
-  const [actor, setActor] = useState('');
+  const { user: currentUser } = useSession();
   const [toolError, setToolError] = useState('');
+  const [labModeError, setLabModeError] = useState('');
   const [busyTool, setBusyTool] = useState('');
+  const [confirmDialog, setConfirmDialog] = useState<{ open: boolean; title: string; message: string; busy: boolean; onConfirm: () => void } | null>(null);
   const events = (data?.events ?? []) as unknown as AuditEvent[];
-  const filtered = useMemo(() => events.filter((event) => (!blockedOnly || Boolean(event.blocked)) && (!actor || event.actor === actor)), [events, blockedOnly, actor]);
-  const titles = { users: 'Users', tools: 'Tools registry', models: 'Model versions', 'audit-log': 'Audit log' };
+  const titles = { users: 'Users', tools: 'Tools registry', models: 'Model versions', 'audit-log': 'Audit log', 'plan-requests': 'Plan change requests', 'scope-policies': 'Scope policies', roes: 'ROE documents' };
+
   async function setToolEnabled(name: string, enabled: boolean) {
     setBusyTool(name);
     setToolError('');
-    try { await api.put(`/admin/tools/${encodeURIComponent(name)}`, { enabled }); reload(); }
-    catch (caught) { setToolError((caught as Error).message); reload(); }
-    finally { setBusyTool(''); }
+    try {
+      await api.put(`/admin/tools/${encodeURIComponent(name)}`, { enabled });
+      setConfirmDialog(null);
+      reload();
+    } catch (caught) {
+      setToolError((caught as Error).message);
+      setConfirmDialog(null);
+      reload();
+    } finally {
+      setBusyTool('');
+    }
   }
-  return <><PageHeader eyebrow="STAFF / ADMINISTRATION" title={titles[kind]} detail={kind === 'audit-log' ? 'All workspace audit events, including the single refused out-of-scope request.' : kind === 'tools' ? 'Enable only the tools administrators have approved for policy generation.' : 'Read-only operational view. Engine integrations are not connected.'} />{loading ? <LoadingState /> : error ? <ErrorState message={error} onRetry={reload} /> : kind === 'audit-log' ? <><div className="panel"><div className="field"><label htmlFor="audit-actor">Filter by actor</label><select id="audit-actor" value={actor} onChange={(event) => setActor(event.target.value)}><option value="">All actors</option>{['requester', 'agent', 'scope_guard', 'reviewer', 'system'].map((value) => <option key={value}>{value}</option>)}</select></div><Checkbox name="blockedOnly" checked={blockedOnly} onChange={(event) => setBlockedOnly(event.target.checked)} label="Show blocked events only" /></div><LogViewer events={filtered} /></> : kind === 'users' ? <><AdminRows kind="users" rows={data?.users ?? []} /><section className="section-block"><div className="section-heading"><h2>Waitlist entries</h2></div><AdminRows kind="waitlist" rows={data?.waitlist ?? []} /></section></> : kind === 'tools' ? <section className="panel"><h2>Enabled tool catalog</h2>{toolError && <Alert tone="danger" role="alert">{toolError}</Alert>}{(data?.tools ?? []).map((tool) => <Checkbox key={String(tool.name)} name={`tool-${String(tool.name)}`} checked={Boolean(tool.enabled)} disabled={busyTool === tool.name} onChange={(event) => void setToolEnabled(String(tool.name), event.target.checked)} label={`${String(tool.name)} enabled for policies`} />)}</section> : <AdminRows kind={kind} rows={data?.[kind] ?? []} />}</>;
+
+  function requestToolToggle(name: string, enabled: boolean) {
+    setConfirmDialog({
+      open: true,
+      title: `${enabled ? 'Enable' : 'Disable'} ${name}`,
+      message: enabled
+        ? `${name} will become available for Scope Guard policy generation. This change is logged.`
+        : `${name} will no longer be available for Scope Guard policy generation. This change is logged.`,
+      busy: false,
+      onConfirm: () => void setToolEnabled(name, enabled),
+    });
+  }
+
+  function showConfirm(title: string, message: string, onConfirm: () => void) {
+    setConfirmDialog({ open: true, title, message, busy: false, onConfirm });
+  }
+
+  function requestLabMode(roeId: string, enabled: boolean) {
+    showConfirm(
+      `${enabled ? 'Enable' : 'Disable'} lab mode`,
+      enabled
+        ? 'Lab mode skips ownership verification and only allows 127.0.0.1 or localhost targets. This change is logged.'
+        : 'Lab mode will be disabled. Ownership verification is required again. This change is logged.',
+      async () => {
+        setConfirmDialog(null);
+        setLabModeError('');
+        try {
+          await api.post(`/admin/roe/${roeId}/lab-mode`, { lab_mode: enabled });
+          reload();
+        } catch (caught) {
+          setLabModeError((caught as Error).message);
+        }
+      },
+    );
+  }
+
+  function handleUserAction(userId: string, action: 'activate' | 'deactivate' | 'role' | 'plan', value: boolean | string) {
+    const actionLabels: Record<string, string> = {
+      activate: 'activate',
+      deactivate: 'deactivate',
+      role: `change role to ${value}`,
+      plan: `change plan to ${value}`
+    };
+    showConfirm(
+      `Confirm ${actionLabels[action]}`,
+      `Are you sure you want to ${actionLabels[action]} this user? This action will be logged.`,
+      async () => {
+        setConfirmDialog(null);
+        try {
+          const updates: Record<string, unknown> = {};
+          if (action === 'activate' || action === 'deactivate') updates.isActive = value;
+          else if (action === 'role') updates.role = value;
+          else if (action === 'plan') updates.planId = value;
+          await api.put(`/admin/users/${userId}`, updates);
+          reload();
+        } catch (caught) {
+          alert((caught as Error).message);
+        }
+      }
+    );
+  }
+
+  async function handlePlanRequestAction(requestId: string, approve: boolean) {
+    const reason = prompt(approve ? 'Optional approval reason:' : 'Rejection reason (required):');
+    if (!approve && !reason) return;
+    try {
+      await api.post(`/admin/plan-requests/${requestId}/decide`, { approve, reason: reason || '' });
+      reload();
+    } catch (caught) {
+      alert((caught as Error).message);
+    }
+  }
+
+  return (
+    <>
+      <PageHeader
+        eyebrow="STAFF / ADMINISTRATION"
+        title={titles[kind]}
+        detail={
+          kind === 'audit-log'
+            ? 'Every recorded workspace action, newest first.'
+            : kind === 'tools'
+            ? 'Turn engine tools on or off for policy generation. Changes are logged.'
+            : kind === 'scope-policies'
+            ? 'Read-only list of versioned Scope Guard policies.'
+            : kind === 'roes'
+            ? 'All uploaded ROE documents. Lab mode is limited to local lab targets.'
+            : kind === 'plan-requests'
+            ? 'Review and approve or reject user plan change requests.'
+            : 'Read-only operational view. Engine integrations are not connected.'
+        }
+      />
+      {loading ? (
+        <LoadingState />
+      ) : error ? (
+        <ErrorState message={error} onRetry={reload} />
+      ) : kind === 'audit-log' ? (
+        <LogViewer events={events} />
+      ) : kind === 'users' ? (
+        <>
+          <section className="panel">
+            <h2>Users</h2>
+            {(data?.users ?? []).map((user: Record<string, unknown>) => (
+              <div key={String(user.id)} className="admin-user-row">
+                <div className="user-info">
+                  <strong>{String(user.display_name ?? user.email)}</strong>
+                  <span className="mono small">{String(user.email)}</span>
+                </div>
+                <div className="user-controls">
+                  <select
+                    value={String(user.role)}
+                    onChange={(e) => handleUserAction(String(user.id), 'role', e.target.value)}
+                    disabled={String(user.id) === currentUser?.id}
+                    className="small"
+                  >
+                    <option value="requester">Requester</option>
+                    <option value="reviewer">Reviewer</option>
+                    <option value="admin">Admin</option>
+                  </select>
+                  <select
+                    value={String(user.plan_id)}
+                    onChange={(e) => handleUserAction(String(user.id), 'plan', e.target.value)}
+                    disabled={String(user.id) === currentUser?.id}
+                    className="small"
+                  >
+                    <option value="free">Free</option>
+                    <option value="starter">Starter</option>
+                    <option value="pro">Pro</option>
+                    <option value="team">Team</option>
+                  </select>
+                  <Checkbox
+                    checked={Boolean(user.is_active)}
+                    onChange={(e) => handleUserAction(String(user.id), e.target.checked ? 'activate' : 'deactivate', e.target.checked)}
+                    disabled={String(user.id) === currentUser?.id}
+                    label={Boolean(user.is_active) ? 'Active' : 'Inactive'}
+                  />
+                </div>
+              </div>
+            ))}
+          </section>
+          <section className="section-block">
+            <div className="section-heading"><h2>Waitlist entries</h2></div>
+            <AdminRows kind="waitlist" rows={data?.waitlist ?? []} />
+          </section>
+        </>
+      ) : kind === 'plan-requests' ? (
+        <section className="panel">
+          <h2>Plan Change Requests</h2>
+          {(data?.requests ?? []).map((request: Record<string, unknown>) => (
+            <div key={String(request.id)} className="admin-plan-request-row">
+              <div className="request-info">
+                <strong>{String(request.display_name ?? request.email)}</strong>
+                <span className="mono small">{String(request.email)}</span>
+                <div className="small">Requested: <strong>{String(request.plan_id)}</strong> · Status: <StatusBadge value={String(request.status)} /></div>
+                {request.decision_note ? <div className="small mono">Note: {String(request.decision_note)}</div> : null}
+              </div>
+              <div className="request-actions">
+                {String(request.status) === 'pending_activation' && (
+                  <>
+                    <Button variant="primary" onClick={() => handlePlanRequestAction(String(request.id), true)}>Approve</Button>
+                    <Button variant="danger" onClick={() => handlePlanRequestAction(String(request.id), false)}>Reject</Button>
+                  </>
+                )}
+              </div>
+            </div>
+          ))}
+        </section>
+      ) : kind === 'tools' ? (
+        <section className="panel">
+          <h2>Tool catalog</h2>
+          <p className="field-hint">Tools registered by the engine. Only enabled tools can be selected by Scope Guard policy generation. Install status is reported by <code>core/check_tools.py</code>.</p>
+          {toolError && <Alert tone="danger" role="alert">{toolError}</Alert>}
+          {(data?.tools ?? []).length === 0 ? <EmptyState title="No engine tools are registered." /> : (data?.tools ?? []).map((tool) => (
+            <div key={String(tool.name)} className="admin-user-row">
+              <div className="user-info">
+                <strong className="mono">{String(tool.name)}</strong>
+                <span className="small">{Boolean(tool.enabled) ? 'Enabled for policies' : 'Disabled'}</span>
+              </div>
+              <div className="user-controls">
+                <Button
+                  variant={Boolean(tool.enabled) ? 'danger' : 'primary'}
+                  disabled={busyTool === String(tool.name)}
+                  onClick={() => requestToolToggle(String(tool.name), !Boolean(tool.enabled))}
+                >
+                  {Boolean(tool.enabled) ? 'Disable' : 'Enable'}
+                </Button>
+              </div>
+            </div>
+          ))}
+        </section>
+      ) : kind === 'roes' ? (
+        <section className="panel">
+          <h2>ROE documents</h2>
+          <p className="field-hint">Lab mode skips ownership verification and is limited to 127.0.0.1 or localhost targets.</p>
+          {labModeError && <Alert tone="danger" role="alert">{labModeError}</Alert>}
+          {(data?.roes ?? []).length === 0 ? <EmptyState title="No ROE documents have been uploaded." /> : (
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead><tr><th scope="col">File</th><th scope="col">Status</th><th scope="col">Owner</th><th scope="col">Target</th><th scope="col">Lab mode</th></tr></thead>
+                <tbody>
+                  {(data?.roes ?? []).map((roe) => {
+                    const status = String(roe.status);
+                    const locked = ['approved', 'expired', 'revoked'].includes(status);
+                    return (
+                      <tr key={String(roe.id)}>
+                        <td data-label="File">{String(roe.file_name)}</td>
+                        <td data-label="Status"><StatusBadge value={status} /></td>
+                        <td data-label="Owner">{String(roe.owner_name ?? roe.owner_email)}<br /><span className="mono small">{String(roe.owner_email)}</span></td>
+                        <td data-label="Target" className="mono small">{String(roe.target_urls ?? '—')}</td>
+                        <td data-label="Lab mode">
+                          <Button
+                            variant={Boolean(roe.lab_mode) ? 'danger' : 'secondary'}
+                            disabled={locked}
+                            onClick={() => requestLabMode(String(roe.id), !Boolean(roe.lab_mode))}
+                          >
+                            {Boolean(roe.lab_mode) ? 'Disable' : 'Enable'}
+                          </Button>
+                          {locked && <span className="small"> Locked after review.</span>}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      ) : kind === 'scope-policies' ? (
+        <section className="panel">
+          <h2>Scope policies</h2>
+          {(data?.policies ?? []).length === 0 ? <EmptyState title="No scope policies have been created." /> : (
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead><tr><th scope="col">Version</th><th scope="col">Status</th><th scope="col">ROE</th><th scope="col">Owner</th><th scope="col">Target</th><th scope="col">Hash</th><th scope="col">Created</th><th scope="col">Expires</th></tr></thead>
+                <tbody>
+                  {(data?.policies ?? []).map((policy) => (
+                    <tr key={String(policy.id)}>
+                      <td data-label="Version">{String(policy.version)}</td>
+                      <td data-label="Status"><StatusBadge value={String(policy.status)} /></td>
+                      <td data-label="ROE" className="mono small">{String(policy.roe_id)}</td>
+                      <td data-label="Owner" className="mono small">{String(policy.user_id)}</td>
+                      <td data-label="Target" className="mono small">{String(policy.target_id)}</td>
+                      <td data-label="Hash" className="mono small">{String(policy.policy_hash).slice(0, 16)}</td>
+                      <td data-label="Created">{new Date(String(policy.created_at)).toLocaleString()}</td>
+                      <td data-label="Expires">{new Date(String(policy.expires_at)).toLocaleString()}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      ) : (
+        <AdminRows kind={kind} rows={data?.[kind] ?? []} />
+      )}
+      {confirmDialog && (
+        <ConfirmDialog
+          open={confirmDialog.open}
+          title={confirmDialog.title}
+          description={confirmDialog.message}
+          busy={confirmDialog.busy || (kind === 'tools' && Boolean(busyTool))}
+          onConfirm={confirmDialog.onConfirm}
+          onCancel={() => setConfirmDialog(null)}
+        />
+      )}
+    </>
+  );
 }
 
 function AdminRows({ kind, rows }: { kind: string; rows: Array<Record<string, unknown>> }) {

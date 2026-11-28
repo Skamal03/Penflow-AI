@@ -1,7 +1,16 @@
 import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { Link } from 'react-router-dom';
-import { sampleReport } from '../data/sample-report';
+import { EmptyState, ErrorState, LoadingState } from '../components/ui';
+import { api } from '../lib/api';
 import type { ReportFinding, ScanReport, SeverityKey } from '../lib/reportTypes';
+
+type StoredReport = {
+  id: string;
+  run_id: string;
+  markdown: string;
+  generated_at: string;
+  report_json: ScanReport | null;
+};
 
 /** Same five levels, colours and wording as core/reporting/schema.py. */
 function levelFor(report: ScanReport, key: SeverityKey) {
@@ -9,7 +18,7 @@ function levelFor(report: ScanReport, key: SeverityKey) {
 }
 
 function sevStyle(colour: string): CSSProperties {
-  return { '--c': colour } as CSSProperties;
+  return { '--c': /^#[\da-f]{6}$/i.test(colour) ? colour : '#64748b' } as CSSProperties;
 }
 
 function duration(seconds: number): string {
@@ -24,6 +33,48 @@ function dateLabel(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
   return `${date.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}, ${date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`;
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  })[character] ?? character);
+}
+
+function buildHtml(report: ScanReport | null, markdown: string): string {
+  const body = report
+    ? `<h1>Security assessment report</h1>
+      <p><strong>Target:</strong> ${escapeHtml(report.target)}</p>
+      <p><strong>Generated:</strong> ${escapeHtml(report.generated_at)} · <strong>Run:</strong> ${escapeHtml(report.run_id)}</p>
+      <p><strong>Overall:</strong> ${escapeHtml(report.overall.label)}</p>
+      <h2>Executive summary</h2><p>${escapeHtml(report.executive_summary)}</p>
+      <h2>Finding totals</h2><ul>${report.severity_scale.map((level) => `<li>${escapeHtml(level.label)}: ${report.counts[level.key]}</li>`).join('')}<li>Total: ${report.counts.total}</li></ul>
+      <h2>Findings</h2>${report.findings.map((finding) => `
+        <article><h3>${escapeHtml(finding.severity)} · ${escapeHtml(finding.name)}</h3>
+          <p><strong>Tool:</strong> ${escapeHtml(finding.tool)} · <strong>URL:</strong> ${escapeHtml(finding.url)}</p>
+          <p>${escapeHtml(finding.summary)}</p><p><strong>Mitigation:</strong> ${escapeHtml(finding.mitigation)}</p>
+          ${finding.technical_note ? `<p><strong>Technical note:</strong> ${escapeHtml(finding.technical_note)}</p>` : ''}
+          ${finding.evidence ? `<pre>${escapeHtml(finding.evidence)}</pre>` : ''}
+        </article>`).join('')}`
+      + `<h2>Tool coverage</h2><p>${escapeHtml(report.coverage_note)}</p><ul>${report.tools.map((tool) => `<li>${escapeHtml(tool.name)} · ${escapeHtml(tool.status)} · ${tool.count} findings · ${escapeHtml(tool.detail)}</li>`).join('')}</ul>
+        <p>AI-assisted text; verify before acting. Schema ${escapeHtml(report.schema_version)}.</p>`
+    : `<h1>Security assessment report</h1><pre>${escapeHtml(markdown)}</pre>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Security assessment report</title><style>body{font:16px/1.6 sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;color:#17212b}pre{white-space:pre-wrap;overflow-wrap:anywhere}article{border-top:1px solid #bbb;padding:1rem 0}h1,h2,h3{line-height:1.25} @media print{body{margin:0;max-width:none}}</style></head><body>${body}</body></html>`;
+}
+
+function downloadText(fileName: string, type: string, contents: string) {
+  const url = URL.createObjectURL(new Blob([contents], { type }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function SeverityPill({ report, finding }: { report: ScanReport; finding: ReportFinding }) {
@@ -64,12 +115,16 @@ function FindingCard({ report, finding, technical }: { report: ScanReport; findi
   );
 }
 
-export function ReportPage({ report = sampleReport }: { report?: ScanReport }) {
+export function ReportPage({ reportId }: { reportId: string }) {
+  const [stored, setStored] = useState<StoredReport | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [revision, setRevision] = useState(0);
   const [severity, setSeverity] = useState<'all' | SeverityKey>('all');
   const [technical, setTechnical] = useState(false);
-
+  const report = stored?.report_json ?? null;
   const findings = useMemo(
-    () => [...report.findings].sort((a, b) => a.severity_rank - b.severity_rank || a.name.localeCompare(b.name)),
+    () => report ? [...report.findings].sort((a, b) => a.severity_rank - b.severity_rank || a.name.localeCompare(b.name)) : [],
     [report],
   );
   const shown = useMemo(
@@ -78,13 +133,48 @@ export function ReportPage({ report = sampleReport }: { report?: ScanReport }) {
   );
 
   useEffect(() => {
-    // Save-as-PDF should always show the full detail, never a collapsed card.
+    let active = true;
+    setLoading(true);
+    setError('');
+    api.get<{ report: StoredReport }>(`/reports/${encodeURIComponent(reportId)}`)
+      .then((result) => { if (active) setStored(result.report); })
+      .catch((caught: Error) => { if (active) setError(caught.message); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [reportId, revision]);
+
+  useEffect(() => {
     const openAll = () => {
       document.querySelectorAll<HTMLDetailsElement>('.rp-card').forEach((card) => { card.open = true; });
     };
     window.addEventListener('beforeprint', openAll);
     return () => window.removeEventListener('beforeprint', openAll);
   }, []);
+
+  if (loading) return <LoadingState label="Loading report" />;
+  if (error) return <ErrorState message={error} onRetry={() => setRevision((value) => value + 1)} />;
+  if (!stored) return <EmptyState title="This report was not found." />;
+
+  const markdown = stored.markdown ?? '';
+  const fileStem = `penflow-report-${stored.run_id.replace(/[^a-z\d._-]/gi, '_')}`;
+  const actions = <>
+    <button className="button button-secondary" onClick={() => downloadText(`${fileStem}.html`, 'text/html;charset=utf-8', buildHtml(report, markdown))}>Download HTML</button>
+    <button className="button button-secondary" onClick={() => downloadText(`${fileStem}.md`, 'text/markdown;charset=utf-8', markdown)}>Download Markdown</button>
+    <button className="button button-secondary" onClick={() => window.print()}>Print / save as PDF</button>
+  </>;
+
+  if (!report) {
+    return (
+      <div className="rp">
+        <header className="app-page-header">
+          <div><span className="eyebrow">WORKSPACE / REPORTS</span><h1>Security test report</h1><p>Run {stored.run_id} · {dateLabel(stored.generated_at)}</p></div>
+          <div className="hero-actions">{actions}</div>
+        </header>
+        <article className="panel report-content"><h2>Report text</h2><pre className="rp-plain-report">{markdown || 'This report has no text content.'}</pre></article>
+        <p><Link to="/app/reports">Back to reports</Link></p>
+      </div>
+    );
+  }
 
   const overall = report.overall;
   const ran = report.tools.filter((tool) => tool.status === 'ok').length;
@@ -96,11 +186,10 @@ export function ReportPage({ report = sampleReport }: { report?: ScanReport }) {
           <span className="eyebrow">WORKSPACE / REPORT</span>
           <h1>Security assessment report</h1>
           <p>
-            Engine report for {report.target}. Rendered from the sample <code>report.json</code> produced by
-            {' '}<code>core/reporting</code>; the backend will serve this file in a later phase.
+            Engine report for {report.target}. Rendered from the structured report stored by the backend.
           </p>
         </div>
-        <button className="button button-secondary" onClick={() => window.print()}>Download PDF</button>
+        <div className="hero-actions">{actions}</div>
       </header>
 
       <section className="rp-cover">
