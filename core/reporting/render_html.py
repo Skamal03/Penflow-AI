@@ -227,8 +227,13 @@ def _finding_card(finding: dict, scale: dict) -> str:
             + "</div>"
         )
 
+    why = (
+        f'<p><strong>Why it matters:</strong> {esc(finding.get("why_it_matters"))}</p>'
+        if finding.get("why_it_matters") else ""
+    )
+
     mitigation = (
-        '<div class="mitigation"><h4>What to do</h4><p>'
+        '<div class="mitigation"><h4>How to fix it</h4><p>'
         + esc(finding.get("mitigation") or "Review this finding and apply the vendor recommendation.")
         + "</p></div>"
     )
@@ -241,7 +246,7 @@ def _finding_card(finding: dict, scale: dict) -> str:
         f'<span class="title">{esc(finding.get("name"))}</span>'
         f'<span class="meta">{esc(finding.get("tool"))} &middot; {esc(finding.get("url"))}</span>'
         f"{auto}</summary>"
-        f'<div class="body"><p>{esc(finding.get("summary"))}</p>{mitigation}{technical}</div>'
+        f'<div class="body"><h4>What it is</h4><p>{esc(finding.get("summary"))}</p>{why}{mitigation}{technical}</div>'
         f"</details>"
     )
 

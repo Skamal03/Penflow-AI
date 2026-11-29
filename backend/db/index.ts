@@ -51,6 +51,10 @@ export async function migrate(): Promise<void> {
     resolve(here, 'migrations/007_report_generated_at.sql'),
     resolve(here, 'migrations/008_scope_policies.sql'),
     resolve(here, 'migrations/009_scope_tool_settings.sql'),
+    resolve(here, 'migrations/010_run_status_cancelled.sql'),
+    resolve(here, 'migrations/011_model_settings.sql'),
+    resolve(here, 'migrations/012_roe_under_review.sql'),
+    resolve(here, 'migrations/013_scope_policy_superseded.sql'),
   ];
   for (const [index, path] of migrations.entries()) {
     const version = index + 1;

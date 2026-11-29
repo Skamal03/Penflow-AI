@@ -114,6 +114,7 @@ def build_findings(raw_findings: list[dict]) -> list[dict]:
             "severity_rank": severity_rank(key),
             "evidence": trim_chars(raw.get("evidence", ""), EVIDENCE_LIMIT),
             "summary": collapse_ws(raw.get("summary") or name),
+            "why_it_matters": SEVERITY_BY_KEY[key]["meaning"],
             "mitigation": "",
             "technical_note": "",
             "text_source": "fallback",

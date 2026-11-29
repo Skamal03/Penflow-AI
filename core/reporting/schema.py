@@ -10,7 +10,7 @@ import re
 from datetime import datetime, timezone
 
 SCHEMA_VERSION = "1.0"
-PROMPT_VERSION = "v1"
+PROMPT_VERSION = "v2"
 
 CORE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # PENFLOW_REPORTS_DIR lets tests (and CI) write somewhere disposable.

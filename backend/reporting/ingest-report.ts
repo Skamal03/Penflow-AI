@@ -43,7 +43,7 @@ function findingUuid(runId: string, findingId: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-async function reportFiles(reportFolderName: string): Promise<{ json: string; markdown: string }> {
+async function reportFiles(reportFolderName: string): Promise<{ json: string; html: string | null }> {
   const configuredDir = process.env.PENFLOW_REPORTS_DIR;
   const reportsDir = resolve(configuredDir || resolve(here, '../../core/reports'));
   const realReportsDir = await realpath(reportsDir);
@@ -51,15 +51,20 @@ async function reportFiles(reportFolderName: string): Promise<{ json: string; ma
   ensureInside(realReportsDir, reportDir);
 
   const jsonPath = await realpath(resolve(reportDir, 'report.json'));
-  const markdownPath = await realpath(resolve(reportDir, 'report.md'));
   ensureInside(realReportsDir, jsonPath);
-  ensureInside(realReportsDir, markdownPath);
+  const json = await readFile(jsonPath, 'utf8');
 
-  const [json, markdown] = await Promise.all([
-    readFile(jsonPath, 'utf8'),
-    readFile(markdownPath, 'utf8'),
-  ]);
-  return { json, markdown };
+  // report.html is optional: the SPA renders from report.json and only uses
+  // this as a downloadable snapshot.
+  let html: string | null = null;
+  try {
+    const htmlPath = await realpath(resolve(reportDir, 'report.html'));
+    ensureInside(realReportsDir, htmlPath);
+    html = await readFile(htmlPath, 'utf8');
+  } catch {
+    html = null;
+  }
+  return { json, html };
 }
 
 export async function ingestReport(runId: string, reportFolderName: string): Promise<IngestedReport> {
@@ -145,16 +150,38 @@ export async function ingestReport(runId: string, reportFolderName: string): Pro
       ...parsedReport,
       owner: { ...reportOwner, user_id: dbRun.owner_id, roe_id: dbRun.roe_id },
     };
+    const overall = typeof parsedReport.overall === 'object' && parsedReport.overall
+      && typeof (parsedReport.overall as Record<string, unknown>).severity === 'string'
+      ? String((parsedReport.overall as Record<string, unknown>).severity)
+      : 'Informational';
+    const counts = isRecord(parsedReport.counts) ? parsedReport.counts : {};
+    const startedAt = typeof parsedReport.started_at === 'string' ? new Date(parsedReport.started_at) : null;
+    const finishedAt = typeof parsedReport.finished_at === 'string' ? new Date(parsedReport.finished_at) : null;
     const storedReport = await client.query(
-      `INSERT INTO reports (id, run_id, owner_id, markdown, generated_at, report_json)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+      `INSERT INTO reports (id, run_id, owner_id, target, overall_severity, counts, status,
+                            report_json, report_html, started_at, finished_at, generated_at)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb, $9, $10, $11, $12)
        ON CONFLICT (run_id) DO UPDATE SET
          owner_id = EXCLUDED.owner_id,
-         markdown = EXCLUDED.markdown,
-         generated_at = EXCLUDED.generated_at,
-         report_json = EXCLUDED.report_json
+         target = EXCLUDED.target,
+         overall_severity = EXCLUDED.overall_severity,
+         counts = EXCLUDED.counts,
+         status = EXCLUDED.status,
+         report_json = EXCLUDED.report_json,
+         report_html = EXCLUDED.report_html,
+         started_at = EXCLUDED.started_at,
+         finished_at = EXCLUDED.finished_at,
+         generated_at = EXCLUDED.generated_at
        RETURNING id, run_id`,
-      [randomUUID(), dbRun.id, dbRun.owner_id, files.markdown, generatedAt, JSON.stringify(reportJson)],
+      [
+        randomUUID(), dbRun.id, dbRun.owner_id,
+        typeof parsedReport.target === 'string' ? parsedReport.target : '',
+        overall, JSON.stringify(counts), 'completed',
+        JSON.stringify(reportJson), files.html,
+        startedAt && Number.isFinite(startedAt.getTime()) ? startedAt : null,
+        finishedAt && Number.isFinite(finishedAt.getTime()) ? finishedAt : null,
+        generatedAt,
+      ],
     );
 
     for (const finding of findings) {

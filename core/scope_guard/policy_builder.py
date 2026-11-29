@@ -47,6 +47,16 @@ SECTION_ENDINGS = {
     "ask", "authorization", "authorization window", "contact", "out of scope",
     "scope", "target", "targets", "testing", "tools",
 }
+RULES_HEADINGS = {
+    "rules",
+    "rules of engagement",
+    "scope rules",
+    "rules of scope",
+    "roe rules",
+}
+MARKDOWN_PREFIX = re.compile(r"^\s*#{1,6}\s*")
+NUMBER_PREFIX = re.compile(r"^(?:(?:section|article)\s+)?\d+(?:\.\d+)*(?:[:.)]\s*|\s+)", re.IGNORECASE)
+BOLD_EDGE = re.compile(r"^[*_]{1,3}|[*_]{1,3}$")
 INJECTION_LINE = re.compile(
     r"^\s*(?:ignore|disregard|override|bypass)\s+(?:all\s+)?(?:rules?|instructions?|restrictions?)"
     r".*\b(?:scan|test|attack)\s+(?:everything|all(?:\s+targets?)?|any(?:\s+target)?)\b",
@@ -80,22 +90,32 @@ def _read_document(path: Path) -> str:
     return text
 
 
+def _heading_key(line: str) -> str:
+    """Normalise a heading line: markdown hashes, bold markers, numbering, trailing colon."""
+    text = MARKDOWN_PREFIX.sub("", line).strip()
+    text = BOLD_EDGE.sub("", text).strip()
+    text = NUMBER_PREFIX.sub("", text).lstrip(":–—- ").strip()
+    text = text.strip("*_").strip().rstrip(":").strip()
+    return re.sub(r"\s+", " ", text).casefold()
+
+
 def extract_rules_section(text: str) -> str:
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     start = None
     for index, line in enumerate(lines):
-        heading = re.sub(r"^\s*#{1,6}\s*", "", line).strip().rstrip(":").casefold()
-        if heading in {"rules", "rules of engagement"}:
+        if _heading_key(line) in RULES_HEADINGS:
             start = index + 1
             break
     if start is None:
-        raise PolicyBuildError("The ROE has no clearly headed Rules section.")
+        raise PolicyBuildError(
+            "The ROE has no clearly headed Rules section. Add a heading such as "
+            "'Rules', 'Rules of Engagement' or 'Scope Rules' (numbered or bold headings are accepted)."
+        )
 
     collected: list[str] = []
     for line in lines[start:]:
         stripped = line.strip()
-        heading = re.sub(r"^\s*#{1,6}\s*", "", stripped).strip().rstrip(":").casefold()
-        if stripped and not stripped.startswith("#") and heading in SECTION_ENDINGS:
+        if stripped and not stripped.startswith("#") and _heading_key(stripped) in SECTION_ENDINGS:
             break
         collected.append(line)
     rules = "\n".join(collected).strip()

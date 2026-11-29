@@ -71,7 +71,7 @@ class PolicyBuilderTests(unittest.TestCase):
 
             def fake_ask(messages, max_tokens, temperature):
                 captured["messages"] = messages
-                self.assertEqual(max_tokens, 1800)
+                self.assertEqual(max_tokens, 4000)
                 self.assertEqual(temperature, 0)
                 return json.dumps(extraction(["nmap"]))
 

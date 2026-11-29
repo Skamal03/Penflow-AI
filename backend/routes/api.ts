@@ -1,7 +1,7 @@
 import bcrypt from 'bcryptjs';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { lookup, resolveTxt } from 'node:dns/promises';
+import { lookup } from 'node:dns/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
@@ -16,7 +16,9 @@ import { requireRole, requireVerified, type SessionUser } from '../auth/deps.js'
 import { clearAuthCookies, createSession, listSessions, revokeAllSessions, revokeSession, rotateSession } from '../auth/sessions.js';
 import { sendAccountExistsEmail, sendPasswordChangedEmail, sendPasswordResetEmail, sendVerificationEmail } from '../email/sender.js';
 import { checkOwnership, listEngineTools, validateRoe } from '../roe/validator-client.js';
+import { getActiveModel, isAllowedModel, MODEL_ALLOWLIST, runModelCheck, setActiveModel } from '../models/groq-client.js';
 import { buildPolicy } from '../scope-guard/policy-client.js';
+import { activeEngineRunCount, cancelEngineRun, startEngineRun } from '../runner/engine-runner.js';
 
 const router = express.Router();
 const here = dirname(fileURLToPath(import.meta.url));
@@ -39,8 +41,11 @@ function safeUser(user: SessionUser) {
   return { id: user.id, email: user.email, displayName: user.display_name, role: user.role, emailVerified: Boolean(user.email_verified), planId: user.plan_id, accountType: user.account_type };
 }
 
-function safeRoe<T extends Record<string, unknown>>(roe: T): T {
-  return { ...roe, scope_token: typeof roe.scope_token === 'string' ? hash(roe.scope_token) : null };
+function safeRoe(roe: Record<string, unknown>): Record<string, unknown> {
+  const safe: Record<string, unknown> = { ...roe, scope_token: typeof roe.scope_token === 'string' ? hash(roe.scope_token) : null };
+  // Lab mode is an admin decision: it is never exposed to requester responses.
+  delete safe.lab_mode;
+  return safe;
 }
 
 function validPassword(password: unknown): password is string {
@@ -67,11 +72,11 @@ class RoeInputError extends Error {
 
 const roeTransitions: Record<string, string[]> = {
   draft: ['submitted', 'revoked'],
-  submitted: ['ownership_pending', 'rejected', 'revoked'],
+  submitted: ['under_review', 'rejected', 'revoked'],
   rejected: ['submitted', 'revoked'],
-  ownership_pending: ['ownership_verified', 'review_pending', 'rejected', 'expired', 'revoked'],
-  ownership_verified: ['review_pending', 'rejected', 'expired', 'revoked'],
-  review_pending: ['approved', 'rejected', 'ownership_pending', 'expired', 'revoked'],
+  ownership_pending: ['ownership_verified', 'under_review', 'rejected', 'expired', 'revoked'],
+  ownership_verified: ['under_review', 'rejected', 'expired', 'revoked'],
+  under_review: ['approved', 'rejected', 'ownership_pending', 'expired', 'revoked'],
   approved: ['expired', 'revoked'],
   expired: ['revoked'],
   revoked: [],
@@ -139,17 +144,20 @@ async function runRoeValidation(roeId: string, ownerId: string, input: Record<st
     throw error;
   }
   await audit(ownerId, 'system', 'roe_validator_call', roeId, `ROE validation returned ${result.status}.`);
+  const score = result.status === 'valid' ? 1 : 0;
   await transaction(async (client) => {
-    await client.query('UPDATE roe_documents SET automated_decision = $1, reasons_json = $2, confidence = NULL WHERE id = $3 AND owner_id = $4', [
+    const current = await client.query<{ lab_mode: boolean }>('SELECT lab_mode FROM roe_documents WHERE id = $1 AND owner_id = $2', [roeId, ownerId]);
+    await client.query('UPDATE roe_documents SET automated_decision = $1, reasons_json = $2, confidence = $3, lab_mode = FALSE WHERE id = $4 AND owner_id = $5', [
       result.status,
       JSON.stringify(result.reasons),
+      score,
       roeId,
       ownerId,
     ]);
-    await changeRoeStatus(client, roeId, ownerId, result.status === 'invalid' ? 'rejected' : 'ownership_pending', 'system', `Validator result: ${result.status}.`);
-    if (result.status === 'valid' && labMode) {
-      await changeRoeStatus(client, roeId, ownerId, 'review_pending', 'system', 'Lab-mode ROE skips ownership verification.');
+    if (current.rows[0]?.lab_mode) {
+      await audit(ownerId, 'system', 'roe_lab_mode_reset', roeId, 'Lab mode reset to false because the ROE returned to review.', false, null, client);
     }
+    await changeRoeStatus(client, roeId, ownerId, 'under_review', 'system', `Automated validation: ${result.status}. Awaiting admin review.`);
   });
   return result;
 }
@@ -158,14 +166,17 @@ async function getOwnerValidationInput(ownerId: string, targetIds: string[], all
   const owner = await one<{ display_name: string; email: string }>('SELECT display_name, email FROM users WHERE id = $1', [ownerId]);
   if (!owner) throw new Error('ROE owner no longer exists.');
   const targets = await query<{ id: string; url: string; owner_id: string; status: string }>(
-    'SELECT id, url, owner_id, status FROM targets WHERE id = ANY($1::uuid[]) AND owner_id = $2',
-    [targetIds, ownerId],
+    'SELECT id, url, owner_id, status FROM targets WHERE id = ANY($1::uuid[])',
+    [targetIds],
   );
-  if (targets.length !== targetIds.length || targets.some((target) => target.owner_id !== ownerId)) {
-    throw new RoeInputError(404, 'One or more targets were not found.');
+  if (targets.length !== targetIds.length) {
+    throw new RoeInputError(400, 'One or more selected targets do not exist.');
+  }
+  if (targets.some((target) => target.owner_id !== ownerId)) {
+    throw new RoeInputError(403, 'You can only submit an ROE for targets you own.');
   }
   if (targets.some((target) => target.status !== 'verified')) {
-    throw new RoeInputError(409, 'Every selected target must already be verified.');
+    throw new RoeInputError(400, 'Every selected target must be verified before you can submit an ROE.');
   }
   return {
     targets: targetIds.map((id) => targets.find((target) => target.id === id)!.url),
@@ -177,8 +188,28 @@ async function getOwnerValidationInput(ownerId: string, targetIds: string[], all
   };
 }
 
+function assertLabModeTargets(targets: string[]): void {
+  for (const target of targets) {
+    let host: string;
+    try {
+      host = new URL(target).hostname.toLowerCase();
+    } catch {
+      throw new RoeInputError(400, 'Lab mode requires valid HTTP or HTTPS targets.');
+    }
+    if (host !== '127.0.0.1' && host !== 'localhost') {
+      throw new RoeInputError(400, 'Lab mode only allows 127.0.0.1 or localhost targets.');
+    }
+  }
+}
+
 function validUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+}
+
+function onlySubsetValid(requested: unknown[], selected: unknown): selected is string[] {
+  return Array.isArray(selected)
+    && selected.every((item) => typeof item === 'string')
+    && requested.every((item) => typeof item === 'string' && (selected as string[]).includes(item));
 }
 
 router.get('/plans', (_req, res) => res.json({ plans }));
@@ -203,17 +234,22 @@ router.post('/auth/register', route(async (req, res) => {
     sendAccountExistsEmail(existing.email);
   } else {
     const id = newId();
-    await run('INSERT INTO users (id, email, password_hash, display_name, account_type, role, email_verified, plan_id, created_at) VALUES ($1, $2, $3, $4, $5, $6, FALSE, $7, $8)', [
+    const emailVerificationRequired = process.env.EMAIL_VERIFICATION === 'true';
+    await run('INSERT INTO users (id, email, password_hash, display_name, account_type, role, email_verified, email_verified_at, plan_id, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)', [
       id,
       normalizedEmail,
       bcrypt.hashSync(password, 12),
       typeof displayName === 'string' && displayName.trim() ? displayName.trim().slice(0, 100) : 'PenflowAI user',
       typeof accountType === 'string' ? accountType.slice(0, 80) : 'business',
       'requester',
+      !emailVerificationRequired,
+      emailVerificationRequired ? null : now(),
       'free',
       now(),
     ]);
-    sendVerificationEmail(normalizedEmail, await issueEmailToken(id, 'verify_email', ipOf(req)));
+    if (emailVerificationRequired) {
+      sendVerificationEmail(normalizedEmail, await issueEmailToken(id, 'verify_email', ipOf(req)));
+    }
     await audit(id, 'requester', 'signup', '/api/auth/register', 'Account created. Email verification is pending.');
   }
   res.status(201).json({ message: 'Check your email to continue.' });
@@ -353,6 +389,10 @@ router.post('/auth/reset-password', route(async (req, res) => {
 }));
 
 router.post('/auth/verify-email', route(async (req, res) => {
+  if (process.env.EMAIL_VERIFICATION !== 'true') {
+    res.json({ message: 'Email verification is disabled for this environment.' });
+    return;
+  }
   if (!await hitRateLimit(`verify_email:${ipOf(req) ?? 'unknown'}`, 10, 60 * 60 * 1000)) {
     res.status(429).json({ error: 'Too many attempts. Try again later.' });
     return;
@@ -370,6 +410,10 @@ router.post('/auth/verify-email', route(async (req, res) => {
 }));
 
 router.post('/auth/resend-verification', route(async (req, res) => {
+  if (process.env.EMAIL_VERIFICATION !== 'true') {
+    res.json({ message: 'Email verification is disabled for this environment.' });
+    return;
+  }
   if (req.user!.email_verified) {
     res.json({ message: 'This email address is already verified.' });
     return;
@@ -397,9 +441,14 @@ router.get('/targets', requireRole('requester'), route(async (req, res) => {
 }));
 
 router.post('/targets', requireVerified, requireRole('requester'), route(async (req, res) => {
-  const { url, label } = req.body ?? {};
+  const { url, label, verificationMethod } = req.body ?? {};
   if (typeof url !== 'string' || typeof label !== 'string' || !/^https?:\/\//i.test(url)) {
     res.status(400).json({ error: 'Enter a complete http or https target URL and a label.' });
+    return;
+  }
+  const method = typeof verificationMethod === 'string' ? verificationMethod : 'dns';
+  if (!['dns', 'file', 'meta'].includes(method)) {
+    res.status(400).json({ error: 'Choose DNS TXT, well-known file, or homepage meta verification.' });
     return;
   }
   let parsed: URL;
@@ -409,9 +458,45 @@ router.post('/targets', requireVerified, requireRole('requester'), route(async (
   const status = blockedHost ? 'blocked' : 'pending';
   const verificationToken = status === 'pending' ? `penflowai-verification=${randomBytes(16).toString('hex')}` : null;
   await run('INSERT INTO targets (id, owner_id, url, label, verification_method, verification_token, status, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)', [
-    id, req.user!.id, parsed.origin, label.slice(0, 120), 'DNS TXT', verificationToken, status, now(),
+    id, req.user!.id, parsed.origin, label.slice(0, 120), method === 'dns' ? 'DNS TXT' : method === 'file' ? 'Well-known file' : 'Homepage meta', verificationToken, status, now(),
   ]);
-  res.status(201).json({ target: await one('SELECT * FROM targets WHERE id = $1 AND owner_id = $2', [id, req.user!.id]), verificationRecord: verificationToken ? { name: `_penflowai-challenge.${parsed.hostname}`, value: verificationToken } : null, message: status === 'blocked' ? 'This target is blocked by the early-access safety policy.' : 'Add the DNS TXT record, then return to verify control.' });
+  const target = await one('SELECT * FROM targets WHERE id = $1 AND owner_id = $2', [id, req.user!.id]);
+  const instructions = verificationToken ? method === 'dns'
+    ? { method: 'dns', name: `_penflowai-challenge.${parsed.hostname}`, value: verificationToken }
+    : method === 'file'
+      ? { method: 'file', path: '/.well-known/penflow-verify.txt', content: verificationToken }
+      : { method: 'meta', tag: `<meta name="penflow-verify" content="${verificationToken}">` }
+    : null;
+  res.status(201).json({
+    target,
+    verificationRecord: instructions?.method === 'dns' ? { name: instructions.name, value: instructions.value } : null,
+    instructions,
+    message: status === 'blocked' ? 'This target is blocked by the early-access safety policy.' : 'Publish the ownership proof, then re-check it.',
+  });
+}));
+
+router.post('/targets/:id/verification', requireRole('requester'), route(async (req, res) => {
+  const target = await one<{ id: string; url: string; status: string }>('SELECT id, url, status FROM targets WHERE id = $1 AND owner_id = $2', [req.params.id, req.user!.id]);
+  if (!target) { res.sendStatus(404); return; }
+  if (target.status === 'blocked') { res.status(409).json({ error: 'This target cannot be verified.' }); return; }
+  if (target.status === 'verified') { res.json({ message: 'Target ownership is already verified.', status: 'verified' }); return; }
+  const requestedMethod = req.body?.method;
+  if (typeof requestedMethod !== 'string' || !['dns', 'file', 'meta'].includes(requestedMethod)) {
+    res.status(400).json({ error: 'Choose dns, file, or meta verification.' });
+    return;
+  }
+  const token = `penflowai-verification=${randomBytes(16).toString('hex')}`;
+  const displayMethod = requestedMethod === 'dns' ? 'DNS TXT' : requestedMethod === 'file' ? 'Well-known file' : 'Homepage meta';
+  await run('UPDATE targets SET verification_method = $1, verification_token = $2, status = $3 WHERE id = $4 AND owner_id = $5', [
+    displayMethod, token, 'pending', target.id, req.user!.id,
+  ]);
+  const hostname = new URL(target.url).hostname;
+  const instructions = requestedMethod === 'dns'
+    ? { method: 'dns', name: `_penflowai-challenge.${hostname}`, value: token }
+    : requestedMethod === 'file'
+      ? { method: 'file', path: '/.well-known/penflow-verify.txt', content: token }
+      : { method: 'meta', tag: `<meta name="penflow-verify" content="${token}">` };
+  res.status(201).json({ instructions, expiresAt: null, message: 'Publish this proof, then re-check ownership.' });
 }));
 
 router.post('/targets/:id/verify', requireRole('requester'), route(async (req, res) => {
@@ -419,16 +504,45 @@ router.post('/targets/:id/verify', requireRole('requester'), route(async (req, r
   if (!target) { res.sendStatus(404); return; }
   if (target.status === 'blocked') { res.status(409).json({ error: 'This target cannot be verified.' }); return; }
   if (target.status === 'verified') { res.json({ message: 'Target ownership is already verified.', status: target.status }); return; }
+  if (!target.verification_token) { res.status(409).json({ error: 'Issue a verification proof before re-checking ownership.' }); return; }
+  let result: Awaited<ReturnType<typeof checkOwnership>>;
   try {
-    const hostname = new URL(target.url).hostname;
-    const records = await resolveTxt(`_penflowai-challenge.${hostname}`);
-    const verified = records.some((record) => record.join('') === target.verification_token);
-    if (!verified) { res.status(409).json({ error: `DNS TXT proof was not found at _penflowai-challenge.${hostname}.` }); return; }
-    await run('UPDATE targets SET status = $1 WHERE id = $2 AND owner_id = $3', ['verified', target.id, req.user!.id]);
-    res.json({ message: 'Target ownership verified.', status: 'verified' });
+    result = await checkOwnership(target.url, target.verification_token);
   } catch {
-    res.status(409).json({ error: 'DNS proof could not be verified. Add the required TXT record and try again.' });
+    res.status(409).json({ error: 'Ownership proof could not be verified. Publish the proof and try again.' });
+    return;
   }
+  if (!result.verified || !result.method) {
+    res.status(409).json({ error: result.detail || 'Ownership proof was not found.' });
+    return;
+  }
+  await run('UPDATE targets SET status = $1, verification_method = $2 WHERE id = $3 AND owner_id = $4', [
+    'verified',
+    result.method === 'dns' ? 'DNS TXT' : result.method === 'file' ? 'Well-known file' : 'Homepage meta',
+    target.id,
+    req.user!.id,
+  ]);
+  res.json({ message: 'Target ownership verified.', status: 'verified', method: result.method });
+}));
+
+router.delete('/targets/:id', requireRole('requester'), route(async (req, res) => {
+  const target = await one<{ id: string }>('SELECT id FROM targets WHERE id = $1 AND owner_id = $2', [req.params.id, req.user!.id]);
+  if (!target) { res.sendStatus(404); return; }
+  const referenced = await one<{ count: number }>(`
+    SELECT (
+      (SELECT COUNT(*) FROM runs WHERE target_id = $1)
+      + (SELECT COUNT(*) FROM scope_policies WHERE target_id = $1)
+      + (SELECT COUNT(*) FROM roe_documents WHERE owner_id = $2 AND target_ids_json::jsonb @> to_jsonb($1::text))
+    )::int AS count`,
+    [target.id, req.user!.id],
+  );
+  if ((referenced?.count ?? 0) > 0) {
+    res.status(409).json({ error: 'This target is attached to an ROE, policy, or run and cannot be deleted.' });
+    return;
+  }
+  await run('DELETE FROM targets WHERE id = $1 AND owner_id = $2', [target.id, req.user!.id]);
+  await audit(req.user!.id, 'requester', 'target_deleted', target.id, 'Unreferenced target deleted.');
+  res.status(204).end();
 }));
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1 } });
@@ -474,15 +588,19 @@ router.post('/roe', requireVerified, requireRole('requester'), upload.single('do
     return;
   }
   const targets = await query<{ id: string; url: string; status: string; owner_id: string }>(
-    'SELECT id, url, status, owner_id FROM targets WHERE id = ANY($1::uuid[]) AND owner_id = $2',
-    [targetIds, req.user!.id],
+    'SELECT id, url, status, owner_id FROM targets WHERE id = ANY($1::uuid[])',
+    [targetIds],
   );
-  if (targets.length !== targetIds.length || targets.some((target) => target.owner_id !== req.user!.id)) {
-    res.sendStatus(404);
+  if (targets.length !== targetIds.length) {
+    res.status(400).json({ error: 'One or more selected targets do not exist.' });
+    return;
+  }
+  if (targets.some((target) => target.owner_id !== req.user!.id)) {
+    res.status(403).json({ error: 'You can only submit an ROE for targets you own.' });
     return;
   }
   if (targets.some((target) => target.status !== 'verified')) {
-    res.status(409).json({ error: 'Every selected target must already be verified.' });
+    res.status(400).json({ error: 'Every selected target must be verified before you can submit an ROE.' });
     return;
   }
   mkdirSync(uploadDir, { recursive: true });
@@ -517,8 +635,8 @@ router.post('/roe/:id/submit', requireVerified, requireRole('requester'), route(
     [req.params.id, req.user!.id],
   );
   if (!roe) { res.sendStatus(404); return; }
-  if (!['draft', 'rejected'].includes(roe.status)) {
-    res.status(409).json({ error: 'Only draft or rejected ROEs can be submitted again.' });
+  if (roe.status !== 'rejected') {
+    res.status(409).json({ error: 'Only rejected ROEs can be submitted again.' });
     return;
   }
   const scope = parseStoredRoeScope(roe.scope_json);
@@ -527,6 +645,7 @@ router.post('/roe/:id/submit', requireVerified, requireRole('requester'), route(
   let input: Awaited<ReturnType<typeof getOwnerValidationInput>>;
   try {
     input = await getOwnerValidationInput(roe.owner_id, targetIds, scope.allowed_tools, scope.start_time, scope.end_time);
+    if (roe.lab_mode) assertLabModeTargets(input.targets);
   } catch (error) {
     if (error instanceof RoeInputError) {
       res.status(error.statusCode).json({ error: error.message });
@@ -545,19 +664,53 @@ router.get('/roe/:id', requireRole('requester'), route(async (req, res) => {
   res.json({ roe: safeRoe(roe) });
 }));
 
+router.get('/roe/:id/download', requireRole('requester'), route(async (req, res) => {
+  const roe = await one<{ file_name: string; file_path: string | null }>(
+    'SELECT file_name, file_path FROM roe_documents WHERE id = $1 AND owner_id = $2',
+    [req.params.id, req.user!.id],
+  );
+  if (!roe?.file_path) { res.sendStatus(404); return; }
+  const documentPath = resolve(roe.file_path);
+  const documentRelativePath = relative(uploadDir, documentPath);
+  if (!documentRelativePath || documentRelativePath.startsWith('..') || isAbsolute(documentRelativePath)) {
+    res.status(409).json({ error: 'The stored ROE document path is invalid.' });
+    return;
+  }
+  res.download(documentPath, roe.file_name);
+}));
+
+router.post('/roe/:id/revoke', requireRole('requester'), route(async (req, res) => {
+  const roe = await one<{ id: string; status: string }>(
+    'SELECT id, status FROM roe_documents WHERE id = $1 AND owner_id = $2',
+    [req.params.id, req.user!.id],
+  );
+  if (!roe) { res.sendStatus(404); return; }
+  if (['revoked', 'expired'].includes(roe.status)) {
+    res.status(409).json({ error: 'This ROE is already terminal.' });
+    return;
+  }
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 2000) : '';
+  await transaction(async (client) => {
+    await changeRoeStatus(client, roe.id, req.user!.id, 'revoked', 'requester', reason || 'Revoked by the ROE owner.');
+    await client.query("UPDATE scope_policies SET status = 'revoked' WHERE roe_id = $1 AND user_id = $2 AND status IN ('draft', 'active')", [roe.id, req.user!.id]);
+  });
+  res.json({ roe: safeRoe(await one<Record<string, unknown>>('SELECT * FROM roe_documents WHERE id = $1 AND owner_id = $2', [roe.id, req.user!.id]) as Record<string, unknown>) });
+}));
+
 router.post('/roe/:id/policy', requireVerified, requireRole('requester', 'admin'), route(async (req, res) => {
   const roe = req.user!.role === 'admin'
-    ? await one<{ id: string; owner_id: string; status: string; automated_decision: string; scope_token: string | null; file_path: string | null; target_ids_json: string; scope_json: string; lab_mode: boolean }>(
+    ? await one<{ id: string; owner_id: string; status: string; scope_token: string | null; file_path: string | null; target_ids_json: string; scope_json: string; lab_mode: boolean }>(
       'SELECT * FROM roe_documents WHERE id = $1',
       [req.params.id],
     )
-    : await one<{ id: string; owner_id: string; status: string; automated_decision: string; scope_token: string | null; file_path: string | null; target_ids_json: string; scope_json: string; lab_mode: boolean }>(
+    : await one<{ id: string; owner_id: string; status: string; scope_token: string | null; file_path: string | null; target_ids_json: string; scope_json: string; lab_mode: boolean }>(
       'SELECT * FROM roe_documents WHERE id = $1 AND owner_id = $2',
       [req.params.id, req.user!.id],
     );
   if (!roe) { res.sendStatus(404); return; }
-  if (roe.status !== 'approved' || !roe.scope_token || !['valid', 'passed'].includes(roe.automated_decision)) {
-    res.status(409).json({ error: 'An approved and validated ROE is required to build a scope policy.' });
+  // A manual admin approval is the authorisation of record: it overrides whatever the automated validator decided.
+  if (roe.status !== 'approved' || !roe.scope_token) {
+    res.status(409).json({ error: 'An approved ROE is required to build a scope policy.' });
     return;
   }
   if (typeof req.body?.targetId !== 'string' || !validUuid(req.body.targetId)) {
@@ -598,6 +751,11 @@ router.post('/roe/:id/policy', requireVerified, requireRole('requester', 'admin'
   }
   const host = parsedTarget.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   const resolvedIps = (await lookup(host, { all: true, verbatim: true })).map((entry) => entry.address);
+  // A loopback IP literal is only testable when an admin approved the ROE in lab mode.
+  if (!roe.lab_mode && (host === '::1' || host.startsWith('127.'))) {
+    res.status(409).json({ error: 'This target is blocked by policy. An admin must approve the ROE in lab mode before a scope policy can be built.' });
+    return;
+  }
   const enabledTools = (await query<{ tool: string }>(
     'SELECT tool FROM scope_tool_settings WHERE enabled = TRUE ORDER BY tool',
   )).map((item) => item.tool);
@@ -625,13 +783,102 @@ router.post('/roe/:id/policy', requireVerified, requireRole('requester', 'admin'
     if (!nextVersion) throw new Error('Could not allocate a scope policy version.');
     await client.query(
       `INSERT INTO scope_policies (id, roe_id, user_id, target_id, version, status, policy_json, policy_hash, created_by, expires_at)
-       VALUES ($1, $2, $3, $4, $5, 'active', $6::jsonb, $7, $8, $9)`,
+       VALUES ($1, $2, $3, $4, $5, 'draft', $6::jsonb, $7, $8, $9)`,
       [policyId, roe.id, roe.owner_id, target.id, nextVersion, JSON.stringify(policy), policy.policy_hash, req.user!.id, policy.time_window.end],
     );
-    await audit(roe.owner_id, req.user!.role, 'scope_policy_created', policyId, `Active scope policy version ${nextVersion} created for ROE ${roe.id}.`, false, null, client);
+    await audit(roe.owner_id, req.user!.role, 'scope_policy_created', policyId, `Draft scope policy version ${nextVersion} created for ROE ${roe.id}.`, false, null, client);
     return nextVersion;
   });
-  res.status(201).json({ policyId, version, policy });
+  res.status(201).json({ policyId, version, policy, status: 'draft' });
+}));
+
+function numberOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/** Plain-language view of the stored policy_json, so the UI never has to guess at the rules. */
+function readablePolicyRules(policyJson: unknown) {
+  const json = (policyJson && typeof policyJson === 'object' ? policyJson : {}) as Record<string, unknown>;
+  const target = (json.target && typeof json.target === 'object' ? json.target : {}) as Record<string, unknown>;
+  const window = (json.time_window && typeof json.time_window === 'object' ? json.time_window : {}) as Record<string, unknown>;
+  const toolLimits = (json.tool_limits && typeof json.tool_limits === 'object' ? json.tool_limits : {}) as Record<string, unknown>;
+  const intrusionLevel = typeof json.max_intrusion_level === 'string' ? json.max_intrusion_level : null;
+  return {
+    target: typeof target.url === 'string' ? target.url : null,
+    allowed_tools: Array.isArray(json.selected_tools)
+      ? json.selected_tools.filter((tool): tool is string => typeof tool === 'string')
+      : [],
+    mode: intrusionLevel === 'none' ? ('passive' as const) : ('active' as const),
+    max_intrusion_level: intrusionLevel,
+    limits: Object.entries(toolLimits).map(([tool, raw]) => {
+      const entry = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+      return {
+        tool,
+        max_rate: numberOrNull(entry.max_rate),
+        max_requests: numberOrNull(entry.max_requests),
+        max_duration_seconds: numberOrNull(entry.max_duration),
+        allowed_flags: Array.isArray(entry.allowed_flags)
+          ? entry.allowed_flags.filter((flag): flag is string => typeof flag === 'string')
+          : [],
+      };
+    }),
+    forbidden_actions: Array.isArray(json.blocked_actions)
+      ? json.blocked_actions.filter((action): action is string => typeof action === 'string')
+      : [],
+    time_window: {
+      start: typeof window.start === 'string' ? window.start : null,
+      end: typeof window.end === 'string' ? window.end : null,
+    },
+  };
+}
+
+router.get('/roe/:id/policies', requireRole('requester', 'admin'), route(async (req, res) => {
+  const roe = req.user!.role === 'admin'
+    ? await one<{ id: string; owner_id: string }>('SELECT id, owner_id FROM roe_documents WHERE id = $1', [req.params.id])
+    : await one<{ id: string; owner_id: string }>('SELECT id, owner_id FROM roe_documents WHERE id = $1 AND owner_id = $2', [req.params.id, req.user!.id]);
+  if (!roe) { res.sendStatus(404); return; }
+  const policies = await query<Record<string, unknown>>(
+    'SELECT id, roe_id, user_id, target_id, version, status, policy_json, policy_hash, created_by, created_at, expires_at FROM scope_policies WHERE roe_id = $1 AND user_id = $2 ORDER BY version DESC',
+    [roe.id, roe.owner_id],
+  );
+  res.json({ policies: policies.map((policy) => ({ ...policy, rules: readablePolicyRules(policy.policy_json) })) });
+}));
+
+router.post('/roe/:id/policy/:policyId/approve', requireVerified, requireRole('requester', 'admin'), route(async (req, res) => {
+  const roe = req.user!.role === 'admin'
+    ? await one<{ id: string; owner_id: string; status: string; scope_token: string | null }>('SELECT id, owner_id, status, scope_token FROM roe_documents WHERE id = $1', [req.params.id])
+    : await one<{ id: string; owner_id: string; status: string; scope_token: string | null }>('SELECT id, owner_id, status, scope_token FROM roe_documents WHERE id = $1 AND owner_id = $2', [req.params.id, req.user!.id]);
+  if (!roe) { res.sendStatus(404); return; }
+  if (roe.status !== 'approved' || !roe.scope_token) {
+    res.status(409).json({ error: 'The approved ROE is no longer valid.' });
+    return;
+  }
+  const policyId = typeof req.params.policyId === 'string' ? req.params.policyId : '';
+  if (!validUuid(policyId)) { res.status(400).json({ error: 'Provide a valid policyId.' }); return; }
+  const policy = await one<{ id: string; target_id: string; status: string; expires_at: Date; policy_json: { selected_tools?: unknown[]; time_window?: { start?: string; end?: string } } }>(
+    'SELECT id, target_id, status, expires_at, policy_json FROM scope_policies WHERE id = $1 AND roe_id = $2 AND user_id = $3',
+    [policyId, roe.id, roe.owner_id],
+  );
+  if (!policy) { res.sendStatus(404); return; }
+  if (policy.status !== 'draft') { res.status(409).json({ error: `This scope policy is already ${policy.status}.` }); return; }
+  const nowMs = Date.now();
+  const start = Date.parse(policy.policy_json.time_window?.start ?? '');
+  const end = Date.parse(policy.policy_json.time_window?.end ?? '');
+  if (!Number.isFinite(start) || !Number.isFinite(end) || nowMs < start || nowMs >= end || policy.expires_at.getTime() <= nowMs) {
+    res.status(409).json({ error: 'The scope policy authorization window is no longer active.' });
+    return;
+  }
+  const superseded = await transaction(async (client) => {
+    // Only one active policy per ROE and target: an earlier approved version can no longer start a run.
+    const replaced = await client.query(
+      "UPDATE scope_policies SET status = 'superseded' WHERE roe_id = $1 AND user_id = $2 AND target_id = $3 AND id <> $4 AND status = 'active' RETURNING id",
+      [roe.id, roe.owner_id, policy.target_id, policy.id],
+    );
+    await client.query("UPDATE scope_policies SET status = 'active' WHERE id = $1 AND roe_id = $2 AND user_id = $3 AND status = 'draft'", [policy.id, roe.id, roe.owner_id]);
+    await audit(roe.owner_id, req.user!.role, 'scope_policy_approved', policy.id, `Scope policy ${policy.id} approved by ${req.user!.role}.`, false, null, client);
+    return replaced.rowCount ?? 0;
+  });
+  res.json({ policyId: policy.id, status: 'active', supersededCount: superseded });
 }));
 
 router.get('/roe/:id/policy', requireRole('requester', 'admin'), route(async (req, res) => {
@@ -644,12 +891,12 @@ router.get('/roe/:id/policy', requireRole('requester', 'admin'), route(async (re
     res.status(400).json({ error: 'Provide a policyId to retrieve one exact policy version.' });
     return;
   }
-  const policy = await one(
+  const policy = await one<Record<string, unknown>>(
     'SELECT id, roe_id, user_id, target_id, version, status, policy_json, policy_hash, created_by, created_at, expires_at FROM scope_policies WHERE id = $1 AND roe_id = $2 AND user_id = $3',
     [policyId, roe.id, roe.owner_id],
   );
   if (!policy) { res.sendStatus(404); return; }
-  res.json({ policy });
+  res.json({ policy: { ...policy, rules: readablePolicyRules(policy.policy_json) } });
 }));
 
 router.post('/roe/:id/policy/revoke', requireRole('admin'), route(async (req, res) => {
@@ -681,9 +928,9 @@ router.post('/roe/:id/verification', requireRole('requester'), route(async (req,
   if (!roe) { res.sendStatus(404); return; }
   if (roe.lab_mode) {
     if (roe.status === 'ownership_pending') {
-      await transaction((client) => changeRoeStatus(client, roe.id, roe.owner_id, 'review_pending', 'system', 'Lab-mode ROE skips ownership verification.'));
+      await transaction((client) => changeRoeStatus(client, roe.id, roe.owner_id, 'under_review', 'system', 'Lab-mode ROE skips ownership verification.'));
     }
-    res.json({ status: 'review_pending', message: 'Lab-mode ROE does not require ownership verification.' });
+    res.json({ status: 'under_review', message: 'Lab-mode ROE does not require ownership verification.' });
     return;
   }
   if (roe.status !== 'ownership_pending') {
@@ -737,9 +984,9 @@ router.post('/roe/:id/verify', requireRole('requester'), route(async (req, res) 
   if (!roe) { res.sendStatus(404); return; }
   if (roe.lab_mode) {
     if (roe.status === 'ownership_pending') {
-      await transaction((client) => changeRoeStatus(client, roe.id, roe.owner_id, 'review_pending', 'system', 'Lab-mode ROE skips ownership verification.'));
+      await transaction((client) => changeRoeStatus(client, roe.id, roe.owner_id, 'under_review', 'system', 'Lab-mode ROE skips ownership verification.'));
     }
-    res.json({ status: 'review_pending', message: 'Lab-mode ROE does not require ownership verification.' });
+    res.json({ status: 'under_review', message: 'Lab-mode ROE does not require ownership verification.' });
     return;
   }
   if (roe.status !== 'ownership_pending') {
@@ -795,32 +1042,70 @@ router.post('/roe/:id/verify', requireRole('requester'), route(async (req, res) 
     return;
   }
   await transaction(async (client) => {
+    const current = await client.query<{ lab_mode: boolean }>('SELECT lab_mode FROM roe_documents WHERE id = $1 AND owner_id = $2', [roe.id, roe.owner_id]);
+    if (current.rows[0]?.lab_mode) {
+      await client.query('UPDATE roe_documents SET lab_mode = FALSE WHERE id = $1 AND owner_id = $2', [roe.id, roe.owner_id]);
+      await audit(roe.owner_id, 'system', 'roe_lab_mode_reset', roe.id, 'Lab mode reset to false because the ROE returned to review.', false, null, client);
+    }
     await changeRoeStatus(client, roe.id, roe.owner_id, 'ownership_verified', 'system', 'All target ownership proofs were verified.');
-    await changeRoeStatus(client, roe.id, roe.owner_id, 'review_pending', 'system', 'Ownership verification completed.');
+    await changeRoeStatus(client, roe.id, roe.owner_id, 'under_review', 'system', 'Ownership verification completed.');
   });
-  res.json({ status: 'review_pending', message: 'All targets were verified. The ROE is waiting for review.' });
+  res.json({ status: 'under_review', message: 'All targets were verified. The ROE is waiting for review.' });
 }));
 
-router.get('/review', requireRole('admin'), route(async (_req, res) => {
-  res.json({ queue: await query(`SELECT r.*, u.display_name AS owner_name, u.email AS owner_email FROM roe_documents r JOIN users u ON u.id = r.owner_id WHERE r.status = 'review_pending' ORDER BY r.uploaded_at`) });
+router.get('/review', requireRole('reviewer', 'admin'), route(async (_req, res) => {
+  res.json({ queue: await query(`SELECT r.*, u.display_name AS owner_name, u.email AS owner_email FROM roe_documents r JOIN users u ON u.id = r.owner_id WHERE r.status = 'under_review' ORDER BY r.uploaded_at`) });
 }));
 
-router.post('/review/:id', requireRole('admin'), route(async (req, res) => {
+router.post('/review/:id', requireRole('reviewer', 'admin'), route(async (req, res) => {
   const { decision, reason } = req.body ?? {};
-  if (!['approve', 'reject'].includes(decision) || typeof reason !== 'string' || !reason.trim()) {
-    res.status(400).json({ error: 'Choose approve or reject and provide a reason.' });
+  const labModeInput = req.body?.lab_mode;
+  if (labModeInput !== undefined && req.user!.role !== 'admin') {
+    res.status(403).json({ error: 'Only an admin can set lab mode.' });
     return;
   }
-  const roe = await one<{ id: string; owner_id: string; status: string }>('SELECT id, owner_id, status FROM roe_documents WHERE id = $1 AND status = $2', [req.params.id, 'review_pending']);
+  if (labModeInput !== undefined && typeof labModeInput !== 'boolean') {
+    res.status(400).json({ error: 'lab_mode must be a boolean.' });
+    return;
+  }
+  if (!['approve', 'reject'].includes(decision)) {
+    res.status(400).json({ error: 'Choose approve or reject.' });
+    return;
+  }
+  const note = typeof reason === 'string' ? reason.trim().slice(0, 2000) : '';
+  if (decision === 'reject' && !note) {
+    res.status(400).json({ error: 'Provide a reason before rejecting an ROE.' });
+    return;
+  }
+  const roe = await one<{ id: string; owner_id: string; status: string; lab_mode: boolean; scope_json: string }>('SELECT id, owner_id, status, lab_mode, scope_json FROM roe_documents WHERE id = $1 AND status = $2', [req.params.id, 'under_review']);
   if (!roe) { res.sendStatus(404); return; }
   if (roe.owner_id === req.user!.id) { res.status(403).json({ error: 'Reviewers cannot decide their own ROE.' }); return; }
+  if (decision === 'reject' && req.user!.role !== 'admin') {
+    res.status(403).json({ error: 'Only an admin can reject an ROE.' });
+    return;
+  }
+  const nextLabMode = decision === 'approve'
+    ? (typeof labModeInput === 'boolean' ? labModeInput : roe.lab_mode)
+    : false;
+  if (nextLabMode) {
+    try {
+      assertLabModeTargets(parseStoredRoeScope(roe.scope_json)?.targets ?? []);
+    } catch (error) {
+      if (error instanceof RoeInputError) { res.status(error.statusCode).json({ error: error.message }); return; }
+      throw error;
+    }
+  }
   const nextStatus = decision === 'approve' ? 'approved' : 'rejected';
   const scopeToken = decision === 'approve' ? randomBytes(32).toString('hex') : null;
+  const storedNote = note || 'Approved without a note.';
   await transaction(async (client) => {
-    await changeRoeStatus(client, roe.id, roe.owner_id, nextStatus, req.user!.role, `${decision}: ${reason.trim().slice(0, 2000)}`);
-    await client.query('UPDATE roe_documents SET reviewer_id = $1, decision = $2, note = $3, reasons_json = $4, decided_at = $5, scope_token = $6, scope_token_issued_at = $7 WHERE id = $8', [
-      req.user!.id, decision, reason.trim().slice(0, 2000), decision === 'reject' ? JSON.stringify([reason.trim().slice(0, 2000)]) : '[]', now(), scopeToken, scopeToken ? now() : null, roe.id,
+    await changeRoeStatus(client, roe.id, roe.owner_id, nextStatus, req.user!.role, note ? `${decision}: ${note}` : `${decision}: no note provided`);
+    await client.query('UPDATE roe_documents SET reviewer_id = $1, decision = $2, note = $3, reasons_json = $4, decided_at = $5, scope_token = $6, scope_token_issued_at = $7, lab_mode = $8 WHERE id = $9', [
+      req.user!.id, decision, storedNote, decision === 'reject' ? JSON.stringify([note]) : '[]', now(), scopeToken, scopeToken ? now() : null, nextLabMode, roe.id,
     ]);
+    if (nextLabMode !== roe.lab_mode) {
+      await audit(roe.owner_id, req.user!.role, 'roe_lab_mode_changed', roe.id, `Lab mode set to ${nextLabMode} at ${decision}.`, false, null, client);
+    }
   });
   res.json({ roe: safeRoe(await one<Record<string, unknown>>('SELECT * FROM roe_documents WHERE id = $1', [roe.id]) as Record<string, unknown>) });
 }));
@@ -833,12 +1118,12 @@ router.post('/runs', requireVerified, requireRole('requester'), route(async (req
   const roeId = req.body?.roeId;
   const targetId = req.body?.targetId;
   const policyId = req.body?.policyId;
-  const roe = typeof roeId === 'string' ? await one<{ id: string; owner_id: string; scope_json: string; status: string; automated_decision: string; scope_token: string | null; target_ids_json: string; lab_mode: boolean }>(
+  const roe = typeof roeId === 'string' ? await one<{ id: string; owner_id: string; scope_json: string; status: string; scope_token: string | null; target_ids_json: string; lab_mode: boolean }>(
     'SELECT * FROM roe_documents WHERE id = $1 AND owner_id = $2',
     [roeId, req.user!.id],
   ) : undefined;
   if (!roe) { res.sendStatus(404); return; }
-  if (roe.status !== 'approved' || !roe.scope_token || !['valid', 'passed'].includes(roe.automated_decision)) {
+  if (roe.status !== 'approved' || !roe.scope_token) {
     res.status(409).json({ error: 'An approved Rules of Engagement document is required before a test can start.' });
     return;
   }
@@ -883,7 +1168,7 @@ router.post('/runs', requireVerified, requireRole('requester'), route(async (req
     res.status(409).json({ error: 'The selected target is not a verified target in this ROE.' });
     return;
   }
-  const policy = await one<{ id: string; target_id: string; status: string; expires_at: Date; policy_json: { time_window?: { start?: string; end?: string } } }>(
+  const policy = await one<{ id: string; target_id: string; status: string; expires_at: Date; policy_json: { selected_tools?: unknown[]; time_window?: { start?: string; end?: string }; target?: { lab_mode?: boolean } } }>(
     'SELECT id, target_id, status, expires_at, policy_json FROM scope_policies WHERE id = $1 AND roe_id = $2 AND user_id = $3',
     [policyId, roe.id, req.user!.id],
   );
@@ -902,20 +1187,59 @@ router.post('/runs', requireVerified, requireRole('requester'), route(async (req
     res.status(409).json({ error: 'The selected target does not match the active scope policy.' });
     return;
   }
-  if (!roe.lab_mode) {
-    const verified = await query<{ target: string }>(
-      'SELECT target FROM roe_verifications WHERE roe_id = $1 AND verified_at IS NOT NULL AND method IS NOT NULL',
-      [roe.id],
-    );
-    if (scope.targets.some((item) => !verified.some((proof) => proof.target === item))) {
-      res.status(409).json({ error: 'Every target in the ROE must pass ownership verification before a run can start.' });
+  if ((policy.policy_json.target?.lab_mode === true) !== roe.lab_mode) {
+    res.status(409).json({ error: 'The scope policy does not match the ROE lab setting. Build and approve a new policy.' });
+    return;
+  }
+  const verifiedTargets = await query<{ id: string }>(
+    "SELECT id FROM targets WHERE id = ANY($1::uuid[]) AND owner_id = $2 AND status = 'verified'",
+    [targetIds, req.user!.id],
+  );
+  if (verifiedTargets.length !== targetIds.length) {
+    res.status(409).json({ error: 'Every target in the ROE must be a verified target before a run can start.' });
+    return;
+  }
+  if (activeEngineRunCount() >= 2) {
+    res.status(429).json({ error: 'Two engine runs are already active. Cancel or wait for an active run to finish.' });
+    return;
+  }
+  const allowedOptions = req.body?.only;
+  let only: string[] = [];
+  if (allowedOptions !== undefined) {
+    if (!Array.isArray(allowedOptions) || !allowedOptions.every((item) => typeof item === 'string')) {
+      res.status(400).json({ error: 'only must be a list of policy-selected tool names.' });
       return;
     }
+    const selected = policy.policy_json.selected_tools;
+    if (!onlySubsetValid(allowedOptions, selected)) {
+      res.status(400).json({ error: 'only may contain only tools selected by the active scope policy.' });
+      return;
+    }
+    only = [...new Set(allowedOptions)];
   }
+  if (req.body?.dryRun === true) {
+    res.status(409).json({ error: 'Dry-run mode is not available to requester accounts.' });
+    return;
+  }
+  if (req.body?.noAi !== undefined && typeof req.body.noAi !== 'boolean') {
+    res.status(400).json({ error: 'noAi must be a boolean.' });
+    return;
+  }
+  if (req.body?.refreshAi !== undefined && typeof req.body.refreshAi !== 'boolean') {
+    res.status(400).json({ error: 'refreshAi must be a boolean.' });
+    return;
+  }
+  if (req.body?.dryRun !== undefined && typeof req.body.dryRun !== 'boolean') {
+    res.status(400).json({ error: 'dryRun must be a boolean.' });
+    return;
+  }
+  const noAi = req.body?.noAi === true;
+  const refreshAi = req.body?.refreshAi === true;
   const id = newId();
-  await run('INSERT INTO runs (id, owner_id, roe_id, policy_id, target_id, status, stage, started_at, scope_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)', [id, req.user!.id, roe.id, policy.id, selectedTarget.id, 'running', 'recon', now(), JSON.stringify([selectedTarget.url])]);
+  await run('INSERT INTO runs (id, owner_id, roe_id, policy_id, target_id, status, stage, started_at, scope_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)', [id, req.user!.id, roe.id, policy.id, selectedTarget.id, 'queued', 'recon', now(), JSON.stringify([selectedTarget.url])]);
   await audit(req.user!.id, 'requester', 'run_started', id, `Run started against ${selectedTarget.url} within the approved ROE scope.`, false, id);
-  res.status(201).json({ run: await one('SELECT * FROM runs WHERE id = $1 AND owner_id = $2', [id, req.user!.id]), simulated: true });
+  startEngineRun({ runId: id, targetUrl: selectedTarget.url, only, noAi, refreshAi, dryRun: false, model: await getActiveModel() });
+  res.status(201).json({ run: await one('SELECT * FROM runs WHERE id = $1 AND owner_id = $2', [id, req.user!.id]) });
 }));
 
 router.get('/runs/:id', requireRole('requester'), route(async (req, res) => {
@@ -923,22 +1247,34 @@ router.get('/runs/:id', requireRole('requester'), route(async (req, res) => {
   if (!run) { res.sendStatus(404); return; }
   const roe = await one<Record<string, unknown>>('SELECT * FROM roe_documents WHERE id = $1 AND owner_id = $2', [run.roe_id, req.user!.id]);
   const events = await query('SELECT * FROM audit_events WHERE run_id = $1 AND owner_id = $2 ORDER BY created_at', [req.params.id, req.user!.id]);
-  res.json({ run, roe: safeRoe(roe as Record<string, unknown>), events, simulated: true });
+  res.json({ run, roe: safeRoe(roe as Record<string, unknown>), events });
 }));
 
 router.post('/runs/:id/stop', requireRole('requester'), route(async (req, res) => {
   const runId = typeof req.params.id === 'string' ? req.params.id : '';
-  const activeRun = await one('SELECT id FROM runs WHERE id = $1 AND owner_id = $2 AND status = $3', [runId, req.user!.id, 'running']);
+  const activeRun = await one<{ id: string }>('SELECT id FROM runs WHERE id = $1 AND owner_id = $2 AND status IN ($3, $4)', [runId, req.user!.id, 'queued', 'running']);
   if (!activeRun) { res.sendStatus(404); return; }
-  await run('UPDATE runs SET status = $1, finished_at = $2 WHERE id = $3 AND owner_id = $4', ['stopped', now(), runId, req.user!.id]);
+  cancelEngineRun(runId);
+  await run('UPDATE runs SET status = $1, finished_at = $2 WHERE id = $3 AND owner_id = $4', ['cancelled', now(), runId, req.user!.id]);
   await audit(req.user!.id, 'requester', 'run_stopped', runId, 'Run stop requested.', false, runId);
-  res.json({ message: 'The simulated run has been stopped.' });
+  res.json({ message: 'The run has been cancelled.', status: 'cancelled' });
 }));
 
 router.get('/runs/:id/log', requireRole('requester'), route(async (req, res) => {
   const runId = typeof req.params.id === 'string' ? req.params.id : '';
   if (!await requireOwnedRun(runId, req.user!.id)) { res.sendStatus(404); return; }
   res.json({ events: await query('SELECT * FROM audit_events WHERE run_id = $1 AND owner_id = $2 ORDER BY created_at', [runId, req.user!.id]) });
+}));
+
+router.get('/runs/:id/audit', requireRole('requester'), route(async (req, res) => {
+  const runId = typeof req.params.id === 'string' ? req.params.id : '';
+  if (!await requireOwnedRun(runId, req.user!.id)) { res.sendStatus(404); return; }
+  res.json({
+    events: await query(
+      'SELECT id, run_id, policy_id, tool, args_json, decision, reason, created_at FROM scope_audit_log WHERE run_id = $1 AND user_id = $2 ORDER BY created_at',
+      [runId, req.user!.id],
+    ),
+  });
 }));
 
 const findingsOrder = `ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, type, component`;
@@ -960,7 +1296,10 @@ router.get('/reports', requireRole('requester'), route(async (req, res) => {
 }));
 
 router.get('/reports/:id', requireRole('requester'), route(async (req, res) => {
-  const report = await one('SELECT id, run_id, owner_id, markdown, generated_at, report_json FROM reports WHERE id = $1 AND owner_id = $2', [req.params.id, req.user!.id]);
+  const report = await one(
+    'SELECT id, run_id, owner_id, target, overall_severity, counts, report_json, report_html, started_at, finished_at, generated_at FROM reports WHERE id = $1 AND owner_id = $2',
+    [req.params.id, req.user!.id],
+  );
   if (!report) { res.sendStatus(404); return; }
   res.json({ report });
 }));
@@ -1080,10 +1419,39 @@ router.put('/admin/tools/:name', requireRole('admin'), route(async (req, res) =>
   await audit(req.user!.id, 'admin', 'scope_tool_toggled', name, `Tool enabled set to ${enabled}.`);
   res.json({ tool: { name, enabled } });
 }));
+router.get('/admin/roes', requireRole('admin'), route(async (_req, res) => {
+  res.json({
+    roes: await query(`SELECT r.id, r.file_name, r.status, r.lab_mode, r.automated_decision, r.uploaded_at, r.decided_at,
+        u.display_name AS owner_name, u.email AS owner_email,
+        (SELECT string_agg(t.url, ', ' ORDER BY t.url) FROM targets t WHERE t.id::text IN (SELECT jsonb_array_elements_text(r.target_ids_json::jsonb))) AS target_urls
+      FROM roe_documents r
+      JOIN users u ON u.id = r.owner_id
+      ORDER BY r.uploaded_at DESC`),
+  });
+}));
+
 router.get('/admin/scope-policies', requireRole('admin'), route(async (_req, res) => {
   res.json({ policies: await query('SELECT id, roe_id, user_id, target_id, version, status, policy_json, policy_hash, created_by, created_at, expires_at FROM scope_policies ORDER BY created_at DESC') });
 }));
-router.get('/admin/models', requireRole('admin'), (_req, res) => res.json({ models: [{ name: 'GPT-OSS', status: 'not connected' }, { name: 'Risk scorer', status: 'simulated data only' }] }));
+router.get('/admin/models', requireRole('admin'), route(async (_req, res) => {
+  const active = await getActiveModel();
+  res.json({
+    active,
+    allowlist: MODEL_ALLOWLIST,
+    health: await runModelCheck(active),
+  });
+}));
+
+router.put('/admin/models', requireRole('admin'), route(async (req, res) => {
+  const model = req.body?.model;
+  if (typeof model !== 'string' || !isAllowedModel(model)) {
+    res.status(400).json({ error: 'Choose a model from the allowlist.' });
+    return;
+  }
+  await setActiveModel(model, req.user!.id);
+  await audit(req.user!.id, 'admin', 'model_changed', model, `Active LLM model set to ${model}.`);
+  res.json({ active: model, allowlist: MODEL_ALLOWLIST, health: await runModelCheck(model) });
+}));
 router.get('/admin/audit-log', requireRole('admin'), route(async (_req, res) => { res.json({ events: await query('SELECT * FROM audit_events ORDER BY created_at DESC') }); }));
 
 router.post('/admin/roe/:id/lab-mode', requireRole('admin'), route(async (req, res) => {
@@ -1105,8 +1473,8 @@ router.post('/admin/roe/:id/lab-mode', requireRole('admin'), route(async (req, r
     await client.query('UPDATE roe_documents SET lab_mode = $1 WHERE id = $2', [labMode, roe.id]);
     await audit(roe.owner_id, 'admin', 'roe_lab_mode_changed', roe.id, `Lab mode set to ${labMode}.`, false, null, client);
     if (labMode && roe.status === 'ownership_pending') {
-      await changeRoeStatus(client, roe.id, roe.owner_id, 'review_pending', 'admin', 'Lab-mode ROE skips ownership verification.');
-    } else if (!labMode && roe.status === 'review_pending') {
+      await changeRoeStatus(client, roe.id, roe.owner_id, 'under_review', 'admin', 'Lab-mode ROE skips ownership verification.');
+    } else if (!labMode && roe.status === 'under_review') {
       await changeRoeStatus(client, roe.id, roe.owner_id, 'ownership_pending', 'admin', 'Lab mode disabled; ownership verification is required.');
     }
   });
@@ -1123,6 +1491,81 @@ router.post('/admin/roe/:id/revoke', requireRole('admin'), route(async (req, res
     await client.query("UPDATE scope_policies SET status = 'revoked' WHERE roe_id = $1 AND user_id = $2 AND status = 'active'", [roe.id, roe.owner_id]);
   });
   res.json({ roe: safeRoe(await one<Record<string, unknown>>('SELECT * FROM roe_documents WHERE id = $1', [roe.id]) as Record<string, unknown>) });
+}));
+
+// Admin: user management (activate/deactivate, role, plan)
+router.put('/admin/users/:id', requireRole('admin'), route(async (req, res) => {
+  const userId = req.params.id;
+  const user = await one<{ id: string; role: string; is_active: boolean; plan_id: string }>('SELECT id, role, is_active, plan_id FROM users WHERE id = $1', [userId]);
+  if (!user) { res.sendStatus(404); return; }
+  if (user.id === req.user!.id) { res.status(400).json({ error: 'Cannot modify your own account.' }); return; }
+
+  const { isActive, role, planId } = req.body ?? {};
+  const updates: string[] = [];
+  const values: unknown[] = [];
+  let paramIndex = 1;
+
+  if (typeof isActive === 'boolean') {
+    updates.push(`is_active = $${paramIndex++}`);
+    values.push(isActive);
+  }
+  if (typeof role === 'string' && ['requester', 'reviewer', 'admin'].includes(role)) {
+    updates.push(`role = $${paramIndex++}`);
+    values.push(role);
+  }
+  if (typeof planId === 'string' && plans.some((p) => p.id === planId)) {
+    updates.push(`plan_id = $${paramIndex++}`);
+    values.push(planId);
+  }
+
+  if (updates.length === 0) { res.status(400).json({ error: 'No valid fields to update.' }); return; }
+
+  values.push(userId);
+  await run(`UPDATE users SET ${updates.join(', ')} WHERE id = $${paramIndex}`, values);
+
+  const action = isActive === false ? 'user_deactivated' : isActive === true ? 'user_activated' : role ? 'user_role_changed' : 'user_plan_changed';
+  const detail = isActive !== undefined ? `Account ${isActive ? 'activated' : 'deactivated'}` : role ? `Role changed to ${role}` : `Plan changed to ${planId}`;
+  await audit(req.user!.id, 'admin', action, String(userId), detail);
+
+  const updated = await one<{ id: string; email: string; display_name: string; role: string; email_verified: boolean; is_active: boolean; plan_id: string; created_at: string }>(
+    'SELECT id, email, display_name, role, email_verified, is_active, plan_id, created_at FROM users WHERE id = $1', [userId]);
+  res.json({ user: updated });
+}));
+
+// Admin: list all plan change requests
+router.get('/admin/plan-requests', requireRole('admin'), route(async (_req, res) => {
+  const requests = await query(
+    'SELECT pcr.*, u.email, u.display_name FROM plan_change_requests pcr JOIN users u ON u.id = pcr.user_id ORDER BY pcr.created_at DESC'
+  );
+  res.json({ requests });
+}));
+
+// Admin: approve/reject plan change request
+router.post('/admin/plan-requests/:id/decide', requireRole('admin'), route(async (req, res) => {
+  const requestId = req.params.id;
+  const { approve, reason } = req.body ?? {};
+  if (typeof approve !== 'boolean') { res.status(400).json({ error: 'approve must be a boolean.' }); return; }
+
+  const request = await one<{ id: string; user_id: string; plan_id: string; status: string }>(
+    'SELECT id, user_id, plan_id, status FROM plan_change_requests WHERE id = $1', [requestId]);
+  if (!request) { res.sendStatus(404); return; }
+  if (request.status !== 'pending_activation') { res.status(409).json({ error: 'Request is not pending.' }); return; }
+
+  await transaction(async (client) => {
+    if (approve) {
+      await client.query('UPDATE users SET plan_id = $1 WHERE id = $2', [request.plan_id, request.user_id]);
+      await client.query("UPDATE plan_change_requests SET status = 'approved', decided_at = $1, decided_by = $2, decision_note = $3 WHERE id = $4",
+        [now(), req.user!.id, reason || '', requestId]);
+      await audit(request.user_id, 'admin', 'plan_change_approved', String(requestId), `Plan change approved. ${reason || ''}`); 
+    } else {
+      await client.query("UPDATE plan_change_requests SET status = 'rejected', decided_at = $1, decided_by = $2, decision_note = $3 WHERE id = $4",
+        [now(), req.user!.id, reason || '', requestId]);
+      await audit(request.user_id, 'admin', 'plan_change_rejected', String(requestId), `Plan change rejected. ${reason || ''}`);
+    }
+  });
+
+  const updated = await one('SELECT * FROM plan_change_requests WHERE id = $1', [requestId]);
+  res.json({ request: updated });
 }));
 
 export default router;

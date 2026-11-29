@@ -7,7 +7,7 @@ export type Status =
   | 'validating'
   | 'ownership_pending'
   | 'ownership_verified'
-  | 'review_pending'
+  | 'under_review'
   | 'approved'
   | 'rejected'
   | 'expired'
@@ -19,7 +19,8 @@ export type Status =
   | 'stopped'
   | 'cancelled'
   | 'complete'
-  | 'failed';
+  | 'failed'
+  | 'superseded';
 
 export type User = {
   id: string;
@@ -47,7 +48,7 @@ export type Roe = {
   file_name: string;
   target_ids_json: string;
   scope_json: string;
-  status: 'draft' | 'submitted' | 'ownership_pending' | 'ownership_verified' | 'review_pending' | 'approved' | 'rejected' | 'expired' | 'revoked';
+  status: 'draft' | 'submitted' | 'ownership_pending' | 'ownership_verified' | 'under_review' | 'approved' | 'rejected' | 'expired' | 'revoked';
   automated_decision: string;
   confidence: number | null;
   reasons_json: string;
@@ -59,13 +60,30 @@ export type Roe = {
   scope_token_issued_at: string | null;
 };
 
+export type ScopePolicyRules = {
+  target: string | null;
+  allowed_tools: string[];
+  mode: 'passive' | 'active';
+  max_intrusion_level: string | null;
+  limits: Array<{
+    tool: string;
+    max_rate: number | null;
+    max_requests: number | null;
+    max_duration_seconds: number | null;
+    allowed_flags: string[];
+  }>;
+  forbidden_actions: string[];
+  time_window: { start: string | null; end: string | null };
+};
+
 export type ScopePolicy = {
   id: string;
   roe_id: string;
   user_id: string;
   target_id: string;
   version: number;
-  status: 'draft' | 'active' | 'revoked';
+  status: 'draft' | 'active' | 'superseded' | 'revoked';
+  rules: ScopePolicyRules;
   policy_json: {
     selected_tools?: string[];
     tool_limits?: Record<string, Record<string, unknown>>;

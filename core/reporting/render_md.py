@@ -56,9 +56,11 @@ def render_md(report: dict) -> str:
         lines.append(f"- **Tool:** `{f.get('tool')}`")
         lines.append(f"- **URL:** {f.get('url')}")
         if f.get("summary"):
-            lines.append(f"- **What it means:** {f['summary']}")
+            lines.append(f"- **What it is:** {f['summary']}")
+        if f.get("why_it_matters"):
+            lines.append(f"- **Why it matters:** {f['why_it_matters']}")
         if f.get("mitigation"):
-            lines.append(f"- **What to do:** {f['mitigation']}")
+            lines.append(f"- **How to fix it:** {f['mitigation']}")
         if f.get("technical_note"):
             lines.append(f"- **Technical note:** {f['technical_note']}")
         if f.get("evidence"):

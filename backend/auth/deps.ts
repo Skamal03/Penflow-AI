@@ -47,7 +47,8 @@ export function requireVerified(req: Request, res: Response, next: NextFunction)
     res.status(401).json({ error: 'Sign in to continue.' });
     return;
   }
-  if (!req.user.email_verified) {
+  const emailVerificationRequired = process.env.EMAIL_VERIFICATION === 'true';
+  if (emailVerificationRequired && !req.user.email_verified) {
     res.status(403).json({ error: 'Verify your email address before starting a test.' });
     return;
   }

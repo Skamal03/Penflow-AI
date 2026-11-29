@@ -218,7 +218,7 @@ export function ErrorState({ message, onRetry }: { message: string; onRetry?: ()
 export function StatusBadge({ value }: { value: string }) {
   const success = ['approved', 'verified', 'ownership_verified', 'complete', 'valid', 'passed'].includes(value);
   const danger = ['rejected', 'blocked', 'failed', 'revoked', 'expired'].includes(value);
-  const warning = ['pending', 'validating', 'submitted', 'ownership_pending', 'review_pending', 'queued', 'running'].includes(value);
+  const warning = ['pending', 'validating', 'submitted', 'ownership_pending', 'under_review', 'queued', 'running'].includes(value);
   return <Badge tone={success ? 'success' : danger ? 'critical' : warning ? 'warning' : 'neutral'}>{value.replaceAll('_', ' ')}</Badge>;
 }
 

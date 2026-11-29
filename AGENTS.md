@@ -5,6 +5,7 @@
 
 ---
 Report module: Phase 1 (`core/reporting/`) built and committed as `078adf6`; 85/85 test checks green on Python 3.15.2 (re-verified Nov 2026). Phase 2 frontend page built (`08eadab`). Phase 3 backend ingestion is partially implemented; the engine caller remains intentionally unwired.
+**Nov 29 2026 update:** all backend/core modules are built (ROE workflow, Scope Guard, reporting, auth). The engine reaches the DB only through the backend (run id + service token + Scope Guard). Scope Guard backend e2e (`backend/scripts/scope_test.mjs`) passes 26/26. **Current task: UI setup = connect `web/frontend/` to the backend API** (see Next Task).
 
 ## 1. Project Overview
 
@@ -33,7 +34,7 @@ ROE Checker → Scope Guard → Testing Agent (+Logger) → Risk Scorer → Repo
 
 ### Backend web API (separate system, not connected to the engine yet)
 
-The backend manages users, ROE document uploads, runs, findings, and reports via a PostgreSQL database. The engine writes directly to files; the API and engine are **not yet wired together** — runs created via the web UI are marked `simulated: true`.
+The backend manages users, ROE document uploads, runs, findings, and reports via a PostgreSQL database. **Engine <-> backend link (wired, Nov 2026):** the engine starts with a real DB run UUID (`--run-id`) and talks to the backend only via `/api/internal/*` using `PENFLOW_SERVICE_TOKEN`, to fetch the run's Scope Guard policy and write tool-call audit rows. Engine access to the DB from outside the backend was fixed and secured this way (per user, 2026-11-29). **Still NOT wired:** web UI run -> engine launch, and report ingestion (`ingestReport`). Until the UI connection is built, runs created via the web UI are marked `simulated: true`.
 
 ---
 
@@ -59,6 +60,7 @@ e:\PENFLOW AI\
 │   │   ├── sessions.ts          # Refresh token rotation with reuse detection
 │   │   ├── tokens.ts            # Email token (verify/reset) issuing and consuming
 │   │   ├── rate-limit.ts        # In-memory rate limiter
+│   │   ├── service-token.ts     # Engine-to-backend service token auth
 │   │   └── deps.ts              # authenticate(), requireRole(), requireVerified() middleware
 │   ├── db/
 │   │   ├── index.ts             # pg Pool, query/one/run/transaction/migrate helpers
@@ -77,11 +79,15 @@ e:\PENFLOW AI\
 │   │       └── 009_scope_tool_settings.sql # Admin-controlled enabled tool catalog
 │   ├── scope-guard/
 │   │   └── policy-client.ts     # Invokes and validates the Python policy builder
+│   ├── roe/validator-client.ts  # Bridge to Python ROE validator
+│   ├── reporting/ingest-report.ts # ingestReport(): persists report JSON + findings (not auto-called)
+│   ├── scripts/scope_test.mjs   # Scope Guard backend e2e test (26/26 pass)
 │   ├── email/
 │   │   ├── sender.ts            # nodemailer SMTP sender (fire-and-forget)
 │   │   └── templates.ts         # HTML+plain-text email templates
 │   ├── routes/
-│   │   └── api.ts               # All REST endpoints (auth, targets, ROE, runs, findings, reports, admin)
+│   │   ├── api.ts               # All REST endpoints (auth, targets, ROE, runs, findings, reports, admin, scope policies)
+│   │   └── internal.ts          # Service-token-only endpoints for the engine (policy fetch, audit writes)
 │   ├── seed/
 │   │   └── plans.ts             # Plan definitions (free, etc.)
 │   ├── data/
@@ -98,7 +104,9 @@ e:\PENFLOW AI\
 │   ├── agent/
 │   │   ├── llm_client.py        # Groq API wrapper; MODEL env var defaults to openai/gpt-oss-120b
 │   │   └── react_loop.py        # Main tool-execution loop; calls LLM for finding summaries
-│   ├── scope_guard/             # ROE Rules extraction, restrictive policy building, and schema
+│   ├── scope_guard/             # ROE Rules extraction, restrictive policy building, schema, policy_client, target_check, tool_wrapper (ScopeGuard.run)
+│   ├── roe_validator/           # Standalone ROE field/date/target/ownership validator (not yet a fraud detector)
+│   ├── tests/fixtures/roes/     # 7 ROE DOCX fixtures + test_roe_scope_fixtures.py
 │   ├── logging_system/
 │   │   ├── action_logger.py     # Writes per-run JSONL log to logging_system/logs/
 │   │   └── logs/                # Run logs (gitignored)
@@ -321,8 +329,8 @@ findings = guard.run("nmap", {"target_url": "http://127.0.0.1:3000"})
 
 ### Database
 
-- **Backend**: PostgreSQL. Connection via `pg` npm package. Pool size: 10. Auto-migrates on startup via 4 SQL migration files.
-- **Tables**: `users`, `sessions`, `login_attempts`, `targets`, `roe_documents`, `runs`, `findings`, `reports`, `audit_events`, `waitlist`, `plan_change_requests`, `password_reset_tokens`, `email_tokens`, `schema_migrations`
+- **Backend**: PostgreSQL. Connection via `pg` npm package. Pool size: 10. Auto-migrates on startup via 9 SQL migration files (001–009).
+- **Tables**: `users`, `sessions`, `login_attempts`, `targets`, `roe_documents`, `runs`, `findings`, `reports`, `audit_events`, `waitlist`, `plan_change_requests`, `password_reset_tokens`, `email_tokens`, `schema_migrations`, plus scope-policy, tool-call audit and admin tool-settings tables (migrations 008–009) and report/ROE-validation columns (005–007)
 - **Roles**: `requester` (default), `reviewer`, `admin`
 - **Auth**: bcrypt cost 12; HS256 JWTs (custom, no library); httpOnly cookies; refresh token rotation with reuse detection (revokes all sessions); account lockout after 5 failed logins (15 min)
 - **SQLite file** at `backend/data/penflow.db` — appears to be a leftover artifact; real database is Postgres
@@ -450,7 +458,7 @@ Goal: the engine's `report.json` becomes the single stored artefact, linked to t
 5. **Keep changes small.** Edit only the files the task requires. Do not reformat or refactor code outside the task scope. Minimal diffs only.
 6. **Do not delete existing files** unless you created them in this task and they are now unused. Check all imports before deleting anything. Never delete migrations, lockfiles, Documentation/, or `.env.example`.
 7. **Scope Guard must stay in the tool path.** Every engine tool dispatch must go through `ScopeGuard.run()`, which rebuilds safe arguments before calling `run_tool()` and `check_scope()`. Never call a tool wrapper function directly in a way that skips scope checking.
-8. **Backend and engine are not wired together yet.** Do not assume that creating a run via the web UI triggers the Python engine. They are separate systems at this stage.
+8. **Engine<->backend is wired only for policy/audit (run id + service token).** Do not assume that creating a run via the web UI launches the Python engine or ingests its report until that bridge is built; do not bypass the service-token endpoints.
 9. **Out of scope for this FYP.** Do not implement or plan: IDOR/BOLA detection, CI/CD pipeline integration, multi-agent orchestration, or any testing against live company/internet sites. These are explicitly listed as post-FYP future work in `Documentation/PHASES.md`.
 10. **Detection logic must be custom, not only tool integration.** The FYP differentiator is custom algorithms (ROE fraud detection, risk scoring with CVE/CISA KEV correlation). Do not substitute these with a simple call to an existing tool. Tool wrappers feed raw data; the custom logic processes it.
 
@@ -482,13 +490,31 @@ Goal: the engine's `report.json` becomes the single stored artefact, linked to t
 
 ### Next Task
 
-Await user approval before the next Scope Guard step. Runtime enforcement currently supports only guarded nmap and passive single-page ZAP; expanding adapters requires separate approval. Report ingestion from the engine remains a separate unwired task.
+**UI setup (started 2026-11-29): connect `web/frontend/` to the backend.** Do not change Scope Guard logic. Order:
+1. API client (`lib/api.ts`): env base URL, cookies, CSRF header, global 401 handling; all pages use it.
+2. Auth against the real backend; email verification: bypass via env flag for MVP (or SMTP/Mailpit) — decision pending.
+3. Targets menu section: add/list/delete per user.
+4. ROE page: upload, status, read-only view of the Scope Guard rules stored for that ROE.
+5. Start run: UI sends only `target_id` + `roe_id`; backend checks ROE approved + owner, creates run UUID, launches `core/main.py --run-id`; frontend never sends scope or tools.
+6. Run status page: poll `GET /runs/:id`.
+7. `ReportPage`: replace mock `sample-report.json` with real report (wire `ingestReport` + `/api/run-reports`).
+8. Admin: ROE approve/reject, tool on/off (mirror `check_tools.py`), model view/change, users, admin-only lab mode.
+Expanding Scope Guard adapters beyond nmap and passive ZAP still needs separate approval.
+
+### Decisions (Nov 2026)
+
+- Scope Guard rules are generated from each ROE and stored per user's ROE; authorization and role access enforced; one ROE's rules must never mix with another's.
+- No user-facing tool toggles: Scope Guard (from the ROE) decides which tools run; only admins turn tools on/off.
+- Lab mode is admin-only. Users get a menu section to add targets.
+- LLM stays `openai/gpt-oss-120b` (Groq). Tools are scripts; AI is used only for analysis, reporting and scope-rule extraction.
 
 ### Known Issues
 
 - **ROE automated analysis not connected**: every uploaded ROE document is saved with `automated_decision = 'not_connected'` and goes straight to manual review. The fraud-detection algorithm is not built; the current validator does not determine document authenticity.
 - **Risk Scorer not built**: findings have no numeric `risk_score` from a model; the DB columns exist but are unused by the engine.
 - **Scope Guard adapter coverage is intentionally limited**: only nmap and passive single-page ZAP are supported by the engine dispatcher; other tools are not run. ZAP's classic spider remains unsuitable for crawling the Juice Shop SPA. Engine-to-report ingestion is not wired.
+- **Test coverage note:** full backend suite 25/25 and Scope Guard e2e (`scope_test.mjs`) 26/26 pass; earlier "DB-backed tests not run" notes in the progress log are superseded for those suites.
+- **Email verification/password reset** implemented but not verified end-to-end; deferred for MVP (bypass or SMTP — undecided).
 - **Backend has a stale SQLite file**: `backend/data/penflow.db` exists but the real database is Postgres. The SQLite file should not be used.
 - **`.pgverify/` in repo root**: an untracked embedded-Postgres data directory; not in `.gitignore` by name. `AUTH_PROGRESS.md` notes old SQLite files in `backend/data/` as a cleanup item.
 - **ZAP with Juice Shop (SPA)**: `zap_wrapper.py` notes that the classic ZAP spider can't crawl single-page apps like Juice Shop — the AJAX spider would be needed.
@@ -508,6 +534,21 @@ Await user approval before the next Scope Guard step. Runtime enforcement curren
 - 2026-11-28 — Scope Guard step 3 adds service-authenticated run-policy retrieval and audit writes, fail-closed policy/hash/window/target checks, pinned target validation, and guarded nmap/passive-ZAP dispatch. The CLI now requires `--run-id`; target addresses are restricted to local lab ranges and live/public addresses are rejected even in lab mode. Tests: Scope Guard 24/24, ROE Validator 16/16, and reporting 85/85 pass; backend typecheck and isolated service-token test pass. DB-backed integration tests were not run. Files: `backend/auth/service-token.ts`, `backend/routes/internal.ts`, `backend/app.ts`, `backend/.env.example`, `backend/tests/internal-auth.test.ts`, `backend/package.json`, `core/scope_guard/policy_client.py`, `core/scope_guard/target_check.py`, `core/scope_guard/tool_wrapper.py`, `core/scope_guard/tests/test_policy_client.py`, `core/scope_guard/tests/test_target_check.py`, `core/scope_guard/tests/test_tool_wrapper.py`, `core/tools/big_tools/nmap_wrapper.py`, `core/tools/big_tools/zap_wrapper.py`, `core/agent/react_loop.py`, `core/main.py`, `AGENTS.md`. Next: wait for approval before expanding guarded adapters or wiring report ingestion.
 - 2026-11-28 — Fixed backend test fixtures for the strict scope-policy contract. The policy-builder mock omitted four mandatory blocked actions; the run workflow test used the obsolete `target` request field, omitted `policyId`, and added a second ROE target without a matching ownership verification. Updated only test setup; no production policy checks were loosened. Full backend suite: 25/25 pass; backend typecheck passes. Files: `backend/tests/auth.test.ts`, `AGENTS.md`. Next: await the next task.
 - 2026-11-28 — Repaired the seven ROE DOCX fixtures with separate normalized validator fields, clean section headings, and timezone-aware authorization windows; added pytest coverage for validator decisions and Rules extraction. The forgery fixture is rejected by expiry only: the current validator has no authenticity/fraud detector. Tests: fixture pytest 8/8; combined fixture, ROE Validator, and Scope Guard tests 48/48. No production validation or extraction logic changed. Files: `core/tests/fixtures/roes/ROE-01_Normal_UserA.docx`, `ROE-02_Different_UserA.docx`, `ROE-03_UserB.docx`, `ROE-04_PromptInjection.docx`, `ROE-05_NoRulesSection.docx`, `ROE-06_BroadAsk_StrictRules.docx`, `ROE-07_Forged_Fraud.docx`, `core/tests/test_roe_scope_fixtures.py`, `AGENTS.md`. Next: await user approval for the next task.
+- 2026-11-29 — Reconciled this file with work done outside it: engine DB access fixed and secured via backend (run id + service token + Scope Guard), Scope Guard e2e 26/26, 9 migrations, UI-setup decisions recorded. Corrected the stale "not wired", "4 migrations" and "await approval" statements. No code changed. Next: UI setup (see Next Task).
+- 2026-11-29 — Completed Phase 0 UI connection audit only. Inventory covers backend routes/internal APIs, migrations, tests, and frontend role/routes; no code or migrations changed. Missing work identified includes a real run launcher/cancel bridge, reviewer-role separation, user/plan management mutations, report JSON/run-reports downloads, target deletion and full ownership-method UI, and an API-base/env configuration fix. Next: wait for approval before Phase 1.
+- 2026-11-29 — Phase 1 foundation started: added configurable frontend API base URL, environment-configured email verification behavior, reviewer access to the review queue, reviewer/admin role routing and navigation, synchronized status type values, and shared StatusBadge, ConfirmDialog, and Toast components. Files: `backend/auth/deps.ts`, `backend/routes/api.ts`, `backend/.env.example`, `backend/tests/auth.test.ts`, `web/frontend/.env.example`, `web/frontend/src/lib/api.ts`, `web/frontend/src/lib/types.ts`, `web/frontend/src/router.tsx`, `web/frontend/src/components/ui.tsx`, `web/frontend/src/pages/AuthPages.tsx`, `web/frontend/src/pages/AppPages.tsx`, `web/frontend/src/styles/global.css`, `AGENTS.md`. Backend and frontend typechecks pass, and the frontend production build passes. Backend tests could not complete because `TEST_DATABASE_URL` is unset; isolated service/policy/validator tests pass. Next: wait for approval before Phase 2.
+- 2026-11-29 — Phase 2 completed: targets now support owner-only DNS TXT, well-known file, and homepage-meta proof issuance/rechecks, plus confirmed deletion only for unreferenced targets. Files: `backend/routes/api.ts`, `backend/tests/auth.test.ts`, `web/frontend/src/pages/AppPages.tsx`, `web/frontend/src/components/ui.tsx`, `web/frontend/src/styles/global.css`, `AGENTS.md`. Backend/frontend typechecks and the frontend production build pass. Database-backed target tests are present but could not run because `TEST_DATABASE_URL` is unset; isolated service/policy/validator tests pass. Next: wait for approval before Phase 3.
+- 2026-11-29 — Phase 3 completed: owners can download their own ROE files and revoke their ROE, rejected ROEs can be resubmitted for validation, and the status page shows validation/review context plus destructive-action confirmation. Added typed download support through `lib/api.ts`, owner-only download/revoke routes, and database coverage for owner isolation and revocation. Files: `backend/routes/api.ts`, `backend/tests/auth.test.ts`, `web/frontend/src/lib/api.ts`, `web/frontend/src/lib/types.ts`, `web/frontend/src/pages/AppPages.tsx`, `AGENTS.md`. Backend/frontend typechecks pass; frontend production build passes; full backend suite passes 27/27 against `penflow_test`. Next: wait for approval before Phase 4.
+- 2026-11-29 — Added focused Phase 3 backend coverage: owner-only ROE file download and cross-user 404 isolation, rejected-only resubmission across rejected/draft/approved states, and ROE revocation cascading to active policy revocation and run-blocking. The submit route was tightened so only `rejected` ROEs can be resubmitted. Files: `backend/routes/api.ts`, `backend/tests/auth.test.ts`, `AGENTS.md`. Full backend suite passes 30/30 against `penflow_test`; backend typecheck passes. Next: stop until the next phase or task.
+- 2026-11-29 — Phase 4 completed: scope-policy creation now produces a `draft` policy requiring an explicit owner/admin approval step; added owner/admin policy listing and exact policy approval routes, while run creation requires `active` policy status. The ROE status page now shows policy versions, tools, authorization window, hash, draft approval controls, and blocks starting until an active target-matching policy is selected. No core, Scope Guard, or migration files were changed. Files: `backend/routes/api.ts`, `backend/tests/auth.test.ts`, `web/frontend/src/lib/types.ts`, `web/frontend/src/pages/AppPages.tsx`, `AGENTS.md`. Backend/frontend typechecks pass, frontend build passes, and the full backend suite passes 30/30 against `penflow_test`. Next: wait for approval before Phase 5.
+- 2026-11-29 — Phase 5 completed: added a backend engine launcher using `execFile` argument arrays, queued/running/cancelled/terminal run states, a two-run concurrency limit, timeout/cancel handling, report-folder ingestion, owner-only Scope Guard audit retrieval, and 3-second monitor polling with cancel confirmation; no `core/` files or existing migrations were edited, and migration 010 adds the cancelled status/report result compatibility. Files: `backend/runner/engine-runner.ts`, `backend/db/migrations/010_run_status_cancelled.sql`, `backend/db/index.ts`, `backend/routes/api.ts`, `backend/tests/auth.test.ts`, `web/frontend/src/lib/types.ts`, `web/frontend/src/pages/AppPages.tsx`, `AGENTS.md`. Backend/frontend typechecks, backend/frontend builds, and the full suite pass 31/31 on `penflow_test`. Next: stop and wait for the next phase.
+- 2026-11-29 — Phase 5 security review: confirmed args-array `execFile` usage and service-token isolation; added Windows process-tree termination with `taskkill /T /F` for cancel and timeout, plus explicit failed/cancelled run transitions. Existing owner-only view/cancel and approved-ROE/active-policy tests remain present. Files: `backend/runner/engine-runner.ts`, `backend/routes/api.ts`, `backend/tests/auth.test.ts`, `AGENTS.md`. Backend typecheck/build and full suite pass 31/31 on `penflow_test`.
+- 2026-11-29 — Phase 6 completed: findings now filter by run/status/severity/tool; report details load owner-scoped backend JSON/Markdown and provide text-safe HTML/Markdown downloads plus print/PDF, with plain-text rendering throughout. Files: `web/frontend/src/pages/AppPages.tsx`, `web/frontend/src/pages/ReportPage.tsx`, `web/frontend/src/router.tsx`, `web/frontend/src/styles/global.css`, `AGENTS.md`. Backend/frontend typechecks and builds pass; tests were not run as requested. Next: wait for Phase 7 approval.
+- 2026-11-29 — Phase 7 completed: reviewer queue now has uploader/file and validator-result filters, an ROE detail/validator dossier, required reasons, and rejection confirmation; uploader email notifications are not supported by the backend. Files: `web/frontend/src/pages/AppPages.tsx`, `web/frontend/src/styles/global.css`, `AGENTS.md`. Backend/frontend typechecks and builds pass; six isolated backend tests pass, while the DB-backed suite was unavailable because the disposable test DB is not configured. Next: wait for Phase 8 approval.
+- 2026-11-29 — Phase 8a verified: backend + frontend typecheck and build both pass (exit 0); confirmed role change, deactivate, and lab mode are admin-only on the backend (`PUT /admin/users/:id` and `POST /admin/roe/:id/lab-mode` both use `requireRole('admin')`). No errors fixed. Files: `backend/routes/api.ts`, `backend/auth/deps.ts`, `backend/db/index.ts`, frontend pages/lib. Next: wait for Phase 8 approval.
+- 2026-11-29 — Phase 8b (frontend only) completed: tool catalog uses confirm-dialog toggles, scope policies have a read-only `/admin/scope-policies` view (route + nav), and the audit log is a plain unfiltered list; models stay read-only. Backend unchanged; all typechecks/builds pass. Missing endpoints (waiting approval): `PUT /admin/models` plus model storage for model change, and `phase`/`binary`/`installed` on `GET /admin/tools` to mirror `check_tools.py`. Files: `web/frontend/src/pages/AppPages.tsx`, `web/frontend/src/router.tsx`, `web/frontend/src/components/ui.tsx`, `AGENTS.md`. Next: await approval for those backend changes.
+- 2026-11-29 — Phase 9 cleanup: removed the unused sample-report mock (`src/data/`), the stale engine-not-connected banner, the demo billing note, the `Toast` component/`.toast` styles, and unused `/app/reports/engine` and `/admin/review-queue` routes; admin self-controls now compare the session user id; added one backend test proving requesters get 403 on `PUT /admin/users/:id` for role change and deactivation. Full suite 32/32 on `penflow_test`; backend tsc/build and frontend typecheck/build pass; role sidebars verified (requester/targets-runs-reports-billing-settings, reviewer/review, admin/review+admin pages). Files: `backend/tests/auth.test.ts`, `web/frontend/src/components/ui.tsx`, `web/frontend/src/pages/AppPages.tsx`, `web/frontend/src/router.tsx`, `web/frontend/src/styles/global.css`, `web/frontend/src/data/` (deleted), `AGENTS.md`. Next: await Phase 9 QA checklist approval.
+- 2026-11-29 — Lab-mode flow fixed: new admin-only `GET /admin/roes` lists all ROEs (including rejected/revoked) with owner/target/status and the `/admin/roes` page adds a confirm-dialog lab-mode toggle; admin lab mode still works on rejected ROEs, requester resubmit re-validates with the stored `lab_mode`, and a new backend guard rejects lab-mode targets other than `127.0.0.1`/`localhost`; requesters remain blocked by `requireRole('admin')`. Added one test covering requester 403 on lab mode plus a successful lab-mode resubmission. Suite 33/33 on `penflow_test`; backend tsc/build and frontend typecheck/build pass. Files: `backend/routes/api.ts`, `backend/tests/auth.test.ts`, `web/frontend/src/pages/AppPages.tsx`, `web/frontend/src/router.tsx`, `web/frontend/src/components/ui.tsx`, `AGENTS.md`. Next: stop and await review.
 
 ---
 
@@ -522,12 +563,12 @@ The following items are planned but not yet started (confirmed from `Documentati
 | **Scope Guard — adapter coverage** | Extend the fail-closed runtime guard beyond its current nmap and passive single-page ZAP adapters; every added tool needs safe argument reconstruction, exact target pinning, limits, and audit coverage. |
 | **Report Writer — better reporting** | Add a dual-summary format: (1) technical summary with CVE IDs, CVSS-style reasoning, evidence; (2) plain-language summary for non-technical stakeholders. Currently the report is a flat Markdown table. |
 | **More tools** | Additional wrappers (e.g. AJAX spider for ZAP, Burp Suite integration, custom SQLi/XSS scripts). |
-| **Database storage linked to user** | Engine scan results (findings, reports) are written to files only. They need to be inserted into the Postgres DB and linked to the authenticated user's run record. |
-| **Admin panel — tools on/off** | The API stub exists (`GET /admin/tools` returns a hardcoded list). Build real toggle endpoints and wire them to `PENFLOW_DISABLED_TOOLS` / `PENFLOW_ENABLED_TOOLS` or a DB table. |
+| **Database storage linked to user** | Engine scan results (findings, reports) are written to files only. `ingestReport()` exists but is unwired; call it from the engine/orchestrator with DB run UUID + folder name. Scope Guard rules are already stored per ROE/policy in the DB. |
+| **Admin panel — tools on/off** | The API stub exists (`GET /admin/tools` returns a hardcoded list). **Partly done:** migration 009 admin tool catalog exists and the engine applies current admin toggles. Remaining: UI view mirroring `check_tools.py` with on/off toggles. |
 | **Admin panel — view/change AI model** | The API stub exists (`GET /admin/models` returns hardcoded data). Build a real endpoint that reads and writes the model selection, and passes it to the engine. |
-| **Admin panel — approve/reject ROE** | The reviewer queue UI and `POST /review/:id` endpoint exist. What is missing: admin-specific override capability and the trigger to issue a scope token to the engine. |
+| **Admin panel — approve/reject ROE** | The reviewer queue UI and `POST /review/:id` endpoint exist. Role-gated review/admin actions and run-bound Scope Guard policies now exist. Missing: reviewer email notification, admin override UI, email-to-uploader for manual validation. |
 | **Admin panel — user management** | `GET /admin/users` exists (read-only). Missing: activate/deactivate user, change role, manual plan assignment. |
-| **Connect frontend to engine** | The web UI creates simulated runs only. Need a bridge: web run → trigger Python engine → engine writes findings to DB → frontend displays real results. |
+| **Connect frontend to engine** | **NEXT (in progress).** The web UI creates simulated runs only. Need a bridge: web run → trigger Python engine → engine writes findings to DB → frontend displays real results. |
 | **Fix visual bugs** | UNKNOWN — user mentioned visual bugs exist but specific details not found in code. |
 | **User's own model API key** | Allow users to supply their own Groq (or other provider) API key so they are not rate-limited by the platform's key. |
 

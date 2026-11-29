@@ -30,7 +30,6 @@ router.get('/runs/:id/scope-policy', async (req, res, next) => {
       target_id: string | null;
       owner_id: string;
       roe_status: string | null;
-      automated_decision: string | null;
       scope_token: string | null;
       lab_mode: boolean | null;
       target_url: string | null;
@@ -41,7 +40,7 @@ router.get('/runs/:id/scope-policy', async (req, res, next) => {
       expires_at: Date | null;
     }>(
       `SELECT r.id AS run_id, r.status AS run_status, r.policy_id, r.target_id, r.owner_id,
-              roe.status AS roe_status, roe.automated_decision, roe.scope_token, roe.lab_mode,
+              roe.status AS roe_status, roe.scope_token, roe.lab_mode,
               target.url AS target_url, target.status AS target_status,
               policy.status AS policy_status, policy.policy_json, policy.policy_hash, policy.expires_at
        FROM runs r
@@ -55,7 +54,6 @@ router.get('/runs/:id/scope-policy', async (req, res, next) => {
     if (!row) { res.sendStatus(404); return; }
     if (row.run_status !== 'running' || !row.policy_id || !row.target_id
       || row.roe_status !== 'approved' || !row.scope_token
-      || !['valid', 'passed'].includes(row.automated_decision ?? '')
       || row.target_status !== 'verified'
       || row.policy_status !== 'active' || !row.policy_json || !row.policy_hash
       || !row.expires_at || row.expires_at.getTime() <= Date.now()

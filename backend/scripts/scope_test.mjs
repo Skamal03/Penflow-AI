@@ -97,7 +97,7 @@ async function flow(c, file, port, win) {
     const s = await c.call(`/roe/${o.roeId}/submit`, 'POST');
     let st = dig((await c.call(`/roe/${o.roeId}`)).body, ['status', 'roe.status']);
     if (st === 'ownership_pending') { await c.call(`/roe/${o.roeId}/verification`, 'POST'); st = dig((await c.call(`/roe/${o.roeId}`)).body, ['status', 'roe.status']); }
-    if (st !== 'review_pending') { o.stage = 'rejected'; o.detail = `status=${st} ${JSON.stringify(s.body)}`; return o; }
+    if (st !== 'under_review') { o.stage = 'rejected'; o.detail = `status=${st} ${JSON.stringify(s.body)}`; return o; }
     const rv = await admin.call(`/review/${o.roeId}`, 'POST', { decision: 'approve', reason: 'Scope Guard test approval' });
     if (rv.status >= 300) { o.stage = 'review-failed'; o.detail = rv.body; return o; }
     const p = await c.call(`/roe/${o.roeId}/policy`, 'POST', { targetId: T[port] });

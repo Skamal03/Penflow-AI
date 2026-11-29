@@ -7,7 +7,9 @@ import type { ReportFinding, ScanReport, SeverityKey } from '../lib/reportTypes'
 type StoredReport = {
   id: string;
   run_id: string;
-  markdown: string;
+  target: string | null;
+  overall_severity: string | null;
+  report_html: string | null;
   generated_at: string;
   report_json: ScanReport | null;
 };
@@ -45,9 +47,8 @@ function escapeHtml(value: string): string {
   })[character] ?? character);
 }
 
-function buildHtml(report: ScanReport | null, markdown: string): string {
-  const body = report
-    ? `<h1>Security assessment report</h1>
+function buildHtml(report: ScanReport): string {
+  const body = `<h1>Security assessment report</h1>
       <p><strong>Target:</strong> ${escapeHtml(report.target)}</p>
       <p><strong>Generated:</strong> ${escapeHtml(report.generated_at)} · <strong>Run:</strong> ${escapeHtml(report.run_id)}</p>
       <p><strong>Overall:</strong> ${escapeHtml(report.overall.label)}</p>
@@ -56,13 +57,14 @@ function buildHtml(report: ScanReport | null, markdown: string): string {
       <h2>Findings</h2>${report.findings.map((finding) => `
         <article><h3>${escapeHtml(finding.severity)} · ${escapeHtml(finding.name)}</h3>
           <p><strong>Tool:</strong> ${escapeHtml(finding.tool)} · <strong>URL:</strong> ${escapeHtml(finding.url)}</p>
-          <p>${escapeHtml(finding.summary)}</p><p><strong>Mitigation:</strong> ${escapeHtml(finding.mitigation)}</p>
+          <h4>What it is</h4><p>${escapeHtml(finding.summary)}</p>
+          <h4>Why it matters</h4><p>${escapeHtml(finding.why_it_matters)}</p>
+          <h4>How to fix it</h4><p>${escapeHtml(finding.mitigation)}</p>
           ${finding.technical_note ? `<p><strong>Technical note:</strong> ${escapeHtml(finding.technical_note)}</p>` : ''}
           ${finding.evidence ? `<pre>${escapeHtml(finding.evidence)}</pre>` : ''}
         </article>`).join('')}`
       + `<h2>Tool coverage</h2><p>${escapeHtml(report.coverage_note)}</p><ul>${report.tools.map((tool) => `<li>${escapeHtml(tool.name)} · ${escapeHtml(tool.status)} · ${tool.count} findings · ${escapeHtml(tool.detail)}</li>`).join('')}</ul>
-        <p>AI-assisted text; verify before acting. Schema ${escapeHtml(report.schema_version)}.</p>`
-    : `<h1>Security assessment report</h1><pre>${escapeHtml(markdown)}</pre>`;
+        <p>AI-assisted text; verify before acting. Schema ${escapeHtml(report.schema_version)}.</p>`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Security assessment report</title><style>body{font:16px/1.6 sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;color:#17212b}pre{white-space:pre-wrap;overflow-wrap:anywhere}article{border-top:1px solid #bbb;padding:1rem 0}h1,h2,h3{line-height:1.25} @media print{body{margin:0;max-width:none}}</style></head><body>${body}</body></html>`;
 }
 
@@ -99,9 +101,12 @@ function FindingCard({ report, finding, technical }: { report: ScanReport; findi
         {finding.text_source === 'fallback' && <span className="rp-auto">auto-text</span>}
       </summary>
       <div className="rp-card-body">
+        <h4>What it is</h4>
         <p>{finding.summary}</p>
+        <h4>Why it matters</h4>
+        <p>{finding.why_it_matters || level.meaning}</p>
         <div className="rp-fix">
-          <h4>What to do</h4>
+          <h4>How to fix it</h4>
           <p>{finding.mitigation}</p>
         </div>
         {technical && (finding.technical_note || finding.evidence) && (
@@ -155,11 +160,12 @@ export function ReportPage({ reportId }: { reportId: string }) {
   if (error) return <ErrorState message={error} onRetry={() => setRevision((value) => value + 1)} />;
   if (!stored) return <EmptyState title="This report was not found." />;
 
-  const markdown = stored.markdown ?? '';
   const fileStem = `penflow-report-${stored.run_id.replace(/[^a-z\d._-]/gi, '_')}`;
   const actions = <>
-    <button className="button button-secondary" onClick={() => downloadText(`${fileStem}.html`, 'text/html;charset=utf-8', buildHtml(report, markdown))}>Download HTML</button>
-    <button className="button button-secondary" onClick={() => downloadText(`${fileStem}.md`, 'text/markdown;charset=utf-8', markdown)}>Download Markdown</button>
+    <button
+      className="button button-secondary"
+      onClick={() => downloadText(`${fileStem}.html`, 'text/html;charset=utf-8', stored.report_html ?? (report ? buildHtml(report) : ''))}
+    >Download HTML</button>
     <button className="button button-secondary" onClick={() => window.print()}>Print / save as PDF</button>
   </>;
 
@@ -170,7 +176,10 @@ export function ReportPage({ reportId }: { reportId: string }) {
           <div><span className="eyebrow">WORKSPACE / REPORTS</span><h1>Security test report</h1><p>Run {stored.run_id} · {dateLabel(stored.generated_at)}</p></div>
           <div className="hero-actions">{actions}</div>
         </header>
-        <article className="panel report-content"><h2>Report text</h2><pre className="rp-plain-report">{markdown || 'This report has no text content.'}</pre></article>
+        <article className="panel report-content">
+          <h2>Report data unavailable</h2>
+          <p>This record has no structured report data, so the findings cannot be shown here. Download the stored HTML report instead.</p>
+        </article>
         <p><Link to="/app/reports">Back to reports</Link></p>
       </div>
     );

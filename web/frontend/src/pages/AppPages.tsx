@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { Alert, Badge, Button, Checkbox, ConfirmDialog, EmptyState, ErrorState, Field, GlassCard, LoadingState, LogViewer, LucideIcon, RiskScore, StageTracker } from '../components/ui';
 import { api } from '../lib/api';
 import { useSession } from '../lib/session';
-import type { AuditEvent, Finding, Plan, Roe, Run, ScopePolicy, Target } from '../lib/types';
+import type { AuditEvent, Finding, Plan, Roe, Run, ScopePolicy, ScopePolicyRules, Target } from '../lib/types';
 import { ReportPage } from './ReportPage';
 
 function useApi<T>(path: string) {
@@ -30,7 +30,7 @@ function PageHeader({ eyebrow, title, detail, action }: { eyebrow: string; title
 }
 
 function StatusBadge({ value }: { value: string }) {
-  const tone = value === 'approved' || value === 'verified' || value === 'complete' || value === 'ownership_verified' || value === 'valid' || value === 'passed' ? 'success' : value === 'rejected' || value === 'invalid' || value === 'blocked' || value === 'failed' || value === 'revoked' ? 'critical' : ['needs_review', 'review_pending', 'running', 'pending', 'submitted', 'ownership_pending'].includes(value) ? 'warning' : 'neutral';
+  const tone = value === 'approved' || value === 'verified' || value === 'complete' || value === 'ownership_verified' || value === 'valid' || value === 'passed' ? 'success' : value === 'rejected' || value === 'invalid' || value === 'blocked' || value === 'failed' || value === 'revoked' ? 'critical' : ['needs_review', 'under_review', 'running', 'pending', 'submitted', 'ownership_pending'].includes(value) ? 'warning' : 'neutral';
   return <Badge tone={tone}>{value.replaceAll('_', ' ')}</Badge>;
 }
 
@@ -367,8 +367,23 @@ function parseJsonArray(value: string | undefined): string[] {
 function roeStep(status: string) {
   if (status === 'draft' || status === 'submitted') return 0;
   if (status === 'rejected' || status === 'ownership_pending') return 1;
-  if (status === 'ownership_verified' || status === 'review_pending') return 2;
+  if (status === 'ownership_verified' || status === 'under_review') return 2;
   return 3;
+}
+
+function formatPolicyDate(value: string | null | undefined): string {
+  if (!value) return 'Not recorded';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+function formatPolicyLimit(limit: ScopePolicyRules['limits'][number]): string {
+  const parts: string[] = [];
+  if (limit.max_rate !== null) parts.push(`up to ${limit.max_rate} requests/sec`);
+  if (limit.max_requests !== null) parts.push(`at most ${limit.max_requests} requests`);
+  if (limit.max_duration_seconds !== null) parts.push(`runs no longer than ${limit.max_duration_seconds}s`);
+  const flags = limit.allowed_flags.length ? ` (flags: ${limit.allowed_flags.join(' ')})` : '';
+  return `${limit.tool} — ${parts.join(', ') || 'no extra limits'}${flags}`;
 }
 
 export function RoeStatusPage() {
@@ -392,8 +407,15 @@ export function RoeStatusPage() {
     else if (!scope.includes(selectedTarget)) setSelectedTarget(scope[0] ?? '');
   }, [scopeJson, selectedTarget]);
   useEffect(() => {
-    const active = (policies.data?.policies ?? []).find((policy) => policy.status === 'active');
-    if (active && selectedPolicyId !== active.id) setSelectedPolicyId(active.id);
+    const list = policies.data?.policies ?? [];
+    if (!list.length) {
+      if (selectedPolicyId) setSelectedPolicyId('');
+      return;
+    }
+    if (list.some((policy) => policy.id === selectedPolicyId)) return;
+    const active = list.find((policy) => policy.status === 'active');
+    const draft = list.find((policy) => policy.status === 'draft');
+    setSelectedPolicyId((active ?? draft ?? list[0])?.id ?? '');
   }, [policies.data, selectedPolicyId]);
   if (loading) return <LoadingState label="Loading authorization status" />;
   if (error) return <ErrorState message={error} onRetry={reload} />;
@@ -403,7 +425,8 @@ export function RoeStatusPage() {
   const roeTargetIds = parseJsonArray(roe.target_ids_json);
   const step = roeStep(status);
   const selectedTargetRecord = targetData?.targets.find((target) => roeTargetIds.includes(target.id) && target.url === selectedTarget && target.status === 'verified');
-  const selectedPolicyRecord = (policies.data?.policies ?? []).find((policy) => policy.id === selectedPolicyId && policy.status === 'active' && policy.target_id === selectedTargetRecord?.id);
+  const selectedPolicy = (policies.data?.policies ?? []).find((policy) => policy.id === selectedPolicyId);
+  const selectedPolicyRecord = selectedPolicy && selectedPolicy.status === 'active' && selectedPolicy.target_id === selectedTargetRecord?.id ? selectedPolicy : undefined;
   async function buildPolicy() {
     if (!selectedTargetRecord) {
       setRunError('Choose a verified target attached to this ROE.');
@@ -499,8 +522,24 @@ export function RoeStatusPage() {
     <section className="panel"><div className="panel-heading"><h2>Approved scope</h2></div>{scope.length ? <ul className="scope-list">{scope.map((target) => <li key={target}><code>{target}</code></li>)}</ul> : <p className="small">No target scope is attached.</p>}
       {roe.scope_token ? <div className="scope-token" style={{ marginTop: 18 }}><strong>Scope token issued</strong><p className="small">Issued {roe.scope_token_issued_at ? new Date(roe.scope_token_issued_at).toLocaleString() : ''}. The displayed value is a stored token hash.</p><code>{roe.scope_token}</code></div> : <div className="scope-none" style={{ marginTop: 18 }}><strong>No token issued</strong><p className="small" style={{ margin: '5px 0 0' }}>No security test can start until this ROE is approved and a scope token is issued.</p></div>}
       {runError && <Alert tone="danger" role="alert">{runError}</Alert>}
-      <div className="section-block"><h3>Scope policy</h3><p className="small">Build a draft from the approved ROE, review the exact restrictions, then approve it before a run can start.</p><label className="field"><span>Target</span><select value={selectedTarget} onChange={(event) => { setSelectedTarget(event.target.value); setSelectedPolicyId(''); setRunError(''); }}>{scope.map((target) => <option key={target} value={target}>{target}</option>)}</select></label>
-        {policies.loading ? <LoadingState label="Loading scope policies" /> : policies.error ? <ErrorState message={policies.error} onRetry={policies.reload} /> : (policies.data?.policies ?? []).length === 0 ? <EmptyState title="No scope policies yet." /> : <div className="table-wrap"><table className="data-table"><thead><tr><th scope="col">Version</th><th scope="col">Status</th><th scope="col">Tools</th><th scope="col">Window</th><th scope="col">Hash</th><th scope="col">Action</th></tr></thead><tbody>{(policies.data?.policies ?? []).map((policy) => <tr key={policy.id}><td data-label="Version">v{policy.version}</td><td data-label="Status"><StatusBadge value={policy.status} /></td><td data-label="Tools"><code>{(policy.policy_json.selected_tools ?? []).join(', ')}</code></td><td data-label="Window"><code>{policy.policy_json.time_window?.start ?? '—'} → {policy.policy_json.time_window?.end ?? '—'}</code></td><td data-label="Hash"><code>{policy.policy_hash.slice(0, 12)}…</code></td><td data-label="Action">{policy.status === 'draft' ? <Button variant="quiet" disabled={startingRun} onClick={() => void approvePolicy(policy.id)}>Approve policy</Button> : policy.status === 'active' ? <Badge tone="success">Approved</Badge> : <Badge tone="critical">Revoked</Badge>}</td></tr>)}</tbody></table></div>}
+      <div className="section-block"><h3>Scope policy</h3><p className="small">Build a draft from the approved ROE, read its rules in plain English, then confirm them before a run can start.</p><label className="field"><span>Target</span><select value={selectedTarget} onChange={(event) => { setSelectedTarget(event.target.value); setSelectedPolicyId(''); setRunError(''); }}>{scope.map((target) => <option key={target} value={target}>{target}</option>)}</select></label>
+        {policies.loading ? <LoadingState label="Loading scope policies" /> : policies.error ? <ErrorState message={policies.error} onRetry={policies.reload} /> : (policies.data?.policies ?? []).length === 0 ? <EmptyState title="No scope policies yet." /> : <div className="table-wrap"><table className="data-table"><thead><tr><th scope="col">Version</th><th scope="col">Status</th><th scope="col">Target</th><th scope="col">Action</th></tr></thead><tbody>{(policies.data?.policies ?? []).map((policy) => <tr key={policy.id}><td data-label="Version">v{policy.version}</td><td data-label="Status">{policy.status === 'superseded' ? <Badge tone="neutral">Replaced by newer rules</Badge> : <StatusBadge value={policy.status} />}</td><td data-label="Target"><code>{policy.rules.target ?? '—'}</code></td><td data-label="Action">{policy.id === selectedPolicyId ? <Badge tone="neutral">Reviewing</Badge> : <Button variant="quiet" onClick={() => setSelectedPolicyId(policy.id)}>Review rules</Button>}</td></tr>)}</tbody></table></div>}
+        {selectedPolicy && <div className="panel" style={{ marginTop: 16 }}>
+          <div className="panel-heading"><h3>Rules for v{selectedPolicy.version}</h3>{selectedPolicy.status === 'superseded' ? <Badge tone="neutral">Replaced by newer rules</Badge> : <StatusBadge value={selectedPolicy.status} />}</div>
+          <ul className="scope-list">
+            <li><strong>Allowed target</strong> <code>{selectedPolicy.rules.target ?? 'Not recorded'}</code></li>
+            <li><strong>Allowed tools</strong> {selectedPolicy.rules.allowed_tools.length ? selectedPolicy.rules.allowed_tools.join(', ') : 'None'}</li>
+            <li><strong>Mode</strong> {selectedPolicy.rules.mode === 'passive' ? 'Passive checks only — no attack traffic' : `Active checks permitted (maximum intrusion level: ${selectedPolicy.rules.max_intrusion_level ?? 'unknown'})`}</li>
+            <li><strong>Valid from</strong> {formatPolicyDate(selectedPolicy.rules.time_window.start)}</li>
+            <li><strong>Valid to</strong> {formatPolicyDate(selectedPolicy.rules.time_window.end)}</li>
+            <li><strong>Limits</strong> {selectedPolicy.rules.limits.length ? selectedPolicy.rules.limits.map(formatPolicyLimit).join(' · ') : 'No per-tool limits recorded'}</li>
+            <li><strong>Forbidden</strong> {selectedPolicy.rules.forbidden_actions.length ? selectedPolicy.rules.forbidden_actions.map((action) => action.replaceAll('_', ' ')).join(', ') : 'Nothing extra recorded'}</li>
+          </ul>
+          <details className="section-block"><summary className="small">Technical details</summary><p className="small">Policy hash <code>{selectedPolicy.policy_hash}</code></p><p className="small">Policy ID <code>{selectedPolicy.id}</code> · Target ID <code>{selectedPolicy.target_id}</code></p></details>
+          {selectedPolicy.status === 'draft' && <div className="hero-actions" style={{ marginTop: 12 }}><Button disabled={startingRun} onClick={() => void approvePolicy(selectedPolicy.id)}>{startingRun ? 'Working…' : 'Confirm these rules'}</Button></div>}
+          {selectedPolicy.status === 'superseded' && <p className="small">A newer policy version is active for this target. This version can no longer start a run.</p>}
+          {selectedPolicy.status === 'active' && <p className="small">These are the rules Scope Guard enforces for this target.</p>}
+        </div>}
         <div className="hero-actions" style={{ marginTop: 14 }}><Button variant="secondary" disabled={!roe.scope_token || !selectedTargetRecord || status !== 'approved' || startingRun} onClick={() => void buildPolicy()}>{startingRun ? 'Working…' : 'Build draft policy'}</Button></div>
       </div>
       <div className="section-block"><h3>Start security test</h3><p className="small">A run can start only with an active policy that matches this ROE and target.</p><Button disabled={!selectedPolicyRecord || status !== 'approved' || startingRun} aria-describedby="roe-start-reason" onClick={() => void startRun()}>{startingRun ? 'Starting…' : 'Start security test'}</Button><span id="roe-start-reason" className="sr-only">{!selectedPolicyRecord ? 'Approve an active scope policy for the selected target.' : ''}</span></div>
@@ -642,7 +681,7 @@ export function SettingsPage() {
 }
 
 export function ReviewQueuePage() {
-  type ReviewItem = Roe & { owner_id: string; owner_name: string; owner_email: string };
+  type ReviewItem = Roe & { owner_id: string; owner_name: string; owner_email: string; lab_mode: boolean };
   const { user } = useSession();
   const { data, loading, error, reload } = useApi<{ queue: ReviewItem[] }>('/review');
   const [notes, setNotes] = useState<Record<string, string>>({});
@@ -651,6 +690,7 @@ export function ReviewQueuePage() {
   const [search, setSearch] = useState('');
   const [validationFilter, setValidationFilter] = useState('all');
   const [busy, setBusy] = useState('');
+  const [labMode, setLabMode] = useState<Record<string, boolean>>({});
   const [rejecting, setRejecting] = useState<ReviewItem | null>(null);
   const queue = (data?.queue ?? []).filter((roe) => roe.owner_id !== user?.id);
   const validationOptions = [...new Set(queue.map((roe) => roe.automated_decision))].sort();
@@ -669,7 +709,9 @@ export function ReviewQueuePage() {
     }
     setBusy(roe.id); setMessages((current) => ({ ...current, [roe.id]: '' })); setNotice('');
     try {
-      await api.post(`/review/${encodeURIComponent(roe.id)}`, { decision, reason: note });
+      const payload: { decision: 'approve' | 'reject'; reason: string; lab_mode?: boolean } = { decision, reason: note };
+      if (decision === 'approve' && user?.role === 'admin') payload.lab_mode = labMode[roe.id] ?? Boolean(roe.lab_mode);
+      await api.post(`/review/${encodeURIComponent(roe.id)}`, payload);
       setNotice(`${roe.file_name}: ${decision} recorded.`);
       setNotes((current) => ({ ...current, [roe.id]: '' }));
       setRejecting(null);
@@ -709,6 +751,7 @@ export function ReviewQueuePage() {
         <div className="review-validator-summary">
           <p><strong>Automated validator:</strong> <StatusBadge value={roe.automated_decision} /></p>
           <p><strong>Confidence:</strong> {roe.confidence === null ? 'Not provided' : roe.confidence.toFixed(2)}</p>
+          {reasons.length > 0 && <p className="small"><strong>Why:</strong> {reasons.join('; ')}</p>}
         </div>
         <details className="review-dossier">
           <summary>View ROE details and validator output</summary>
@@ -733,6 +776,7 @@ export function ReviewQueuePage() {
         <p id={`${reasonId}-count`} className="small">{(notes[roe.id] ?? '').length} / 2000 characters</p>
         {messages[roe.id] && <Alert tone="danger" role="alert">{messages[roe.id]}</Alert>}
         <div className="hero-actions">
+          {user?.role === 'admin' && <Checkbox name={`lab-mode-${roe.id}`} checked={labMode[roe.id] ?? Boolean(roe.lab_mode)} onChange={(event) => setLabMode((current) => ({ ...current, [roe.id]: event.target.checked }))} label="Lab mode" />}
           <Button disabled={Boolean(busy)} onClick={() => requestDecision(roe, 'approve')}>Approve</Button>
           <Button variant="danger" disabled={Boolean(busy)} onClick={() => requestDecision(roe, 'reject')}>Reject</Button>
         </div>

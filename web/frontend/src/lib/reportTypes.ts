@@ -47,6 +47,7 @@ export type ReportFinding = {
   severity_rank: number;
   evidence: string;
   summary: string;
+  why_it_matters: string;
   mitigation: string;
   technical_note: string;
   text_source: TextSource;

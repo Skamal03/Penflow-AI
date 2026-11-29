@@ -117,8 +117,9 @@
           "severity_key": {"enum": ["critical", "high", "medium", "low", "informational"]},
           "severity_rank": {"type": "integer", "minimum": 0, "maximum": 4},
           "evidence": {"type": "string", "maxLength": 600},
-          "summary": {"type": "string", "description": "Plain English, max 30 words"},
-          "mitigation": {"type": "string", "description": "Plain English fix steps, max 40 words"},
+          "summary": {"type": "string", "description": "What it is, in plain English, max 25 words"},
+          "why_it_matters": {"type": "string", "description": "Why it matters for this target, max 25 words"},
+          "mitigation": {"type": "string", "description": "How to fix it: plain English steps, max 40 words"},
           "technical_note": {"type": "string", "description": "Max 25 words"},
           "text_source": {"enum": ["ai", "cache", "fallback"]},
           "risk_score": {"type": ["number", "null"], "description": "Reserved for the Risk Scorer"},
@@ -128,7 +129,7 @@
         },
         "required": [
           "id", "name", "tool", "url", "severity", "severity_key", "severity_rank",
-          "evidence", "summary", "mitigation", "technical_note", "text_source",
+          "evidence", "summary", "why_it_matters", "mitigation", "technical_note", "text_source",
           "risk_score", "cve", "kev", "owasp"
         ],
         "additionalProperties": true

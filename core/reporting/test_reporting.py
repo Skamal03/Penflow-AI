@@ -53,8 +53,8 @@ def _fake_llm_factory():
         if "issues" not in user:
             return "The scan found a few weaknesses. Fix the most severe ones first."
         ids = re.findall(r'"id":\s*"([0-9a-f]{12})"', user)
-        items = [{"id": i, "s": "A test summary for this issue.", "m": "A test fix step.",
-                  "t": "Test technical note."} for i in ids]
+        items = [{"id": i, "s": "A test summary for this issue.", "w": "A test reason it matters.",
+                  "m": "A test fix step.", "t": "Test technical note."} for i in ids]
         return "```json\n" + json.dumps({"items": items}) + "\n```"
 
     return fake
@@ -120,7 +120,7 @@ def test_coverage(report):
 
 def test_finding_fields(report):
     required = ("id", "name", "tool", "url", "severity", "severity_rank", "evidence",
-                "summary", "mitigation", "technical_note", "text_source",
+                "summary", "why_it_matters", "mitigation", "technical_note", "text_source",
                 "risk_score", "cve", "kev", "owasp")
     for key in required:
         check(f"finding field '{key}'", all(key in f for f in report["findings"]))
@@ -155,6 +155,7 @@ def test_no_ai_zero_tokens():
     check("--no-ai marks fallback", report["ai"]["used"] is False and report["ai"]["fallback_used"] is True)
     check("--no-ai still writes summaries", all(f["summary"] for f in report["findings"]))
     check("--no-ai still writes mitigations", all(f["mitigation"] for f in report["findings"]))
+    check("--no-ai still explains why it matters", all(f["why_it_matters"] for f in report["findings"]))
     check("fallback text matches the issue type",
           any("script" in f["summary"].lower() for f in report["findings"]
               if "scripting" in f["name"].lower()))
@@ -170,7 +171,7 @@ def test_llm_failure_falls_back():
     check("fallback report still produced", os.path.exists(paths["html"]))
     check("all text is fallback", all(f["text_source"] == "fallback" for f in report["findings"]))
     check("fallback text is non-empty",
-          all(f["summary"] and f["mitigation"] for f in report["findings"]))
+          all(f["summary"] and f["why_it_matters"] and f["mitigation"] for f in report["findings"]))
     check("ai.used false on failure", report["ai"]["used"] is False)
     check("fallback_used flagged", report["ai"]["fallback_used"] is True)
 
