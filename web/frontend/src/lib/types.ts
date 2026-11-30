@@ -40,7 +40,10 @@ export type Target = {
   label: string;
   verification_method: string;
   verification_token?: string | null;
-  status: 'verified' | 'pending' | 'blocked';
+  status: 'pending' | 'verified' | 'approved' | 'rejected' | 'blocked';
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
+  reject_reason?: string | null;
 };
 
 export type Roe = {

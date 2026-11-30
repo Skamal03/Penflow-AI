@@ -329,7 +329,7 @@ test('ROE download is owner-only and returns the stored file', async () => {
   try {
     assert.equal((await owner.login('requester@penflow.test', demoPassword)).status, 200);
     assert.equal((await other.login('requester2@penflow.test', demoPassword)).status, 200);
-    const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = (SELECT id FROM users WHERE email = 'requester@penflow.test') AND status = 'verified' ORDER BY id LIMIT 1");
+    const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = (SELECT id FROM users WHERE email = 'requester@penflow.test') AND status = 'approved' ORDER BY id LIMIT 1");
     assert.ok(target);
     const uploaded = await uploadRoe(owner, target.id);
     roeId = uploaded.id;
@@ -357,7 +357,7 @@ test('only rejected ROEs can be resubmitted', async () => {
   try {
     assert.equal((await client.login('requester@penflow.test', demoPassword)).status, 200);
     const owner = await db.one<{ id: string }>("SELECT id FROM users WHERE email = 'requester@penflow.test'");
-    const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = $1 AND status = 'verified' ORDER BY id LIMIT 1", [owner?.id]);
+    const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = $1 AND status = 'approved' ORDER BY id LIMIT 1", [owner?.id]);
     assert.ok(owner && target);
 
     const rejectedId = await insertWorkflowRoe(owner.id, target.id, { status: 'rejected' });
@@ -376,7 +376,7 @@ test('only rejected ROEs can be resubmitted', async () => {
   }
 });
 
-test('ROE submission requires an existing, owned, verified target', async () => {
+test('ROE submission requires an existing, owned, approved target', async () => {
   const previousValidation = validationResponse;
   const restoreRunner = setValidatorRunner(mockedValidatorRunner);
   validationResponse = { status: 'valid', reasons: [], targets: [] };
@@ -385,7 +385,7 @@ test('ROE submission requires an existing, owned, verified target', async () => 
     assert.equal((await client.login('requester@penflow.test', demoPassword)).status, 200);
     const owner = await db.one<{ id: string }>("SELECT id FROM users WHERE email = 'requester@penflow.test'");
     const unverified = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = $1 AND status = 'pending' LIMIT 1", [owner?.id]);
-    const foreign = await db.one<{ id: string }>("SELECT t.id FROM targets t JOIN users u ON u.id = t.owner_id WHERE u.email = 'requester2@penflow.test' AND t.status = 'verified' LIMIT 1");
+    const foreign = await db.one<{ id: string }>("SELECT t.id FROM targets t JOIN users u ON u.id = t.owner_id WHERE u.email = 'requester2@penflow.test' AND t.status = 'approved' LIMIT 1");
     assert.ok(owner && unverified && foreign);
 
     assert.equal((await client.requestForm('/api/roe', roeForm(''))).status, 400);
@@ -428,7 +428,7 @@ test('admins can view and change the active model only from the allowlist', asyn
 
 test('admins can approve without a note and rejection always requires a reason', async () => {
   const owner = await db.one<{ id: string }>("SELECT id FROM users WHERE email = 'requester@penflow.test'");
-  const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = $1 AND status = 'verified' ORDER BY id LIMIT 1", [owner?.id]);
+  const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = $1 AND status = 'approved' ORDER BY id LIMIT 1", [owner?.id]);
   assert.ok(owner && target);
   const approveRoe = await insertWorkflowRoe(owner.id, target.id, { status: 'under_review' });
   const rejectRoe = await insertWorkflowRoe(owner.id, target.id, { status: 'under_review' });
@@ -461,7 +461,7 @@ test('revoking an ROE revokes active policies and blocks new runs', async () => 
   try {
     assert.equal((await client.login('requester@penflow.test', demoPassword)).status, 200);
     const owner = await db.one<{ id: string }>("SELECT id FROM users WHERE email = 'requester@penflow.test'");
-    const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = $1 AND status = 'verified' ORDER BY id LIMIT 1", [owner?.id]);
+    const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = $1 AND status = 'approved' ORDER BY id LIMIT 1", [owner?.id]);
     assert.ok(owner && target);
     roeId = await insertWorkflowRoe(owner.id, target.id, { status: 'approved' });
     policyId = await insertWorkflowPolicy(owner.id, roeId, target.id);
@@ -487,7 +487,7 @@ test('ROE owners can download and revoke their own documents', async () => {
   try {
     assert.equal((await owner.login('requester@penflow.test', demoPassword)).status, 200);
     assert.equal((await other.login('requester2@penflow.test', demoPassword)).status, 200);
-    const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = (SELECT id FROM users WHERE email = 'requester@penflow.test') AND status = 'verified' ORDER BY id LIMIT 1");
+    const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = (SELECT id FROM users WHERE email = 'requester@penflow.test') AND status = 'approved' ORDER BY id LIMIT 1");
     assert.ok(target);
     const uploaded = await uploadRoe(owner, target.id);
     roeId = uploaded.id;
@@ -567,7 +567,7 @@ test('scope policies are isolated by ROE and owner and runs require the exact ma
   const otherOwner = await db.one<{ id: string }>("SELECT id FROM users WHERE email = 'requester2@penflow.test'");
   const adminUser = await db.one<{ id: string }>("SELECT id FROM users WHERE email = 'admin@penflow.test'");
   const target = await db.one<{ id: string }>(
-    "SELECT id FROM targets WHERE owner_id = (SELECT id FROM users WHERE email = 'requester@penflow.test') AND status = 'verified' ORDER BY id LIMIT 1",
+    "SELECT id FROM targets WHERE owner_id = (SELECT id FROM users WHERE email = 'requester@penflow.test') AND status = 'approved' ORDER BY id LIMIT 1",
   );
   assert.ok(owner && otherOwner && adminUser && target);
   const secondTargetId = randomUUID();
@@ -580,7 +580,7 @@ test('scope policies are isolated by ROE and owner and runs require the exact ma
   const secondTargetUrl = 'http://localhost:3001';
   await db.run(
     'INSERT INTO targets (id, owner_id, url, label, verification_method, status, created_at) VALUES ($1, $2, $3, $4, $5, $6, NOW())',
-    [secondTargetId, owner.id, secondTargetUrl, 'Second test target', 'DNS TXT', 'verified'],
+    [secondTargetId, owner.id, secondTargetUrl, 'Second test target', 'DNS TXT', 'approved'],
   );
   const roeAScope = await db.one<{ scope_json: string }>('SELECT scope_json FROM roe_documents WHERE id = $1 AND owner_id = $2', [roeA, owner.id]);
   assert.ok(roeAScope);
@@ -667,7 +667,7 @@ test('a run cannot start without an approved ROE or an active policy', async () 
   const client = new Client();
   assert.equal((await client.login('requester@penflow.test', demoPassword)).status, 200);
   const owner = await db.one<{ id: string }>("SELECT id FROM users WHERE email = 'requester@penflow.test'");
-  const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = $1 AND status = 'verified' ORDER BY id LIMIT 1", [owner?.id]);
+  const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = $1 AND status = 'approved' ORDER BY id LIMIT 1", [owner?.id]);
   assert.ok(owner && target);
   const createdRoes: string[] = [];
   try {
@@ -688,7 +688,7 @@ test('a run cannot start without an approved ROE or an active policy', async () 
 
 test('an admin-approved ROE builds a draft policy even when the automated validator failed', async () => {
   const owner = await db.one<{ id: string }>("SELECT id FROM users WHERE email = 'requester@penflow.test'");
-  const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = $1 AND status = 'verified' ORDER BY id LIMIT 1", [owner?.id]);
+  const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = $1 AND status = 'approved' ORDER BY id LIMIT 1", [owner?.id]);
   assert.ok(owner && target);
   const uploadPath = join(process.cwd(), 'data', 'roe-uploads');
   await mkdir(uploadPath, { recursive: true });
@@ -720,7 +720,7 @@ test('an admin-approved ROE builds a draft policy even when the automated valida
 
 test('approving a newer policy supersedes earlier versions and runs use the newest', async () => {
   const owner = await db.one<{ id: string }>("SELECT id FROM users WHERE email = 'requester@penflow.test'");
-  const target = await db.one<{ id: string; url: string }>("SELECT id, url FROM targets WHERE owner_id = $1 AND status = 'verified' ORDER BY id LIMIT 1", [owner?.id]);
+  const target = await db.one<{ id: string; url: string }>("SELECT id, url FROM targets WHERE owner_id = $1 AND status = 'approved' ORDER BY id LIMIT 1", [owner?.id]);
   assert.ok(owner && target);
   const uploadPath = join(process.cwd(), 'data', 'roe-uploads');
   await mkdir(uploadPath, { recursive: true });
@@ -789,7 +789,7 @@ test('invalid validator results keep the ROE under review and ignore requester l
   let filePath = '';
   try {
     assert.equal((await client.login('requester@penflow.test', demoPassword)).status, 200);
-    const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = (SELECT id FROM users WHERE email = 'requester@penflow.test') AND status = 'verified' ORDER BY id LIMIT 1");
+    const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = (SELECT id FROM users WHERE email = 'requester@penflow.test') AND status = 'approved' ORDER BY id LIMIT 1");
     assert.ok(target);
     const form = roeForm(target.id, { lab_mode: 'true', owner_name: 'Untrusted Name', owner_contact: 'untrusted@example.test' });
     const response = await client.requestForm('/api/roe', form);
@@ -827,7 +827,7 @@ test('wrong and expired ownership tokens do not verify a ROE', async () => {
   let filePath = '';
   try {
     assert.equal((await client.login('requester@penflow.test', demoPassword)).status, 200);
-    const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = (SELECT id FROM users WHERE email = 'requester@penflow.test') AND status = 'verified' ORDER BY id LIMIT 1");
+    const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = (SELECT id FROM users WHERE email = 'requester@penflow.test') AND status = 'approved' ORDER BY id LIMIT 1");
     assert.ok(target);
     const roe = await uploadRoe(client, target.id);
     roeId = roe.id;
@@ -861,7 +861,7 @@ test('all successful target proofs move a ROE into the review queue', async () =
   let filePath = '';
   try {
     assert.equal((await client.login('requester@penflow.test', demoPassword)).status, 200);
-    const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = (SELECT id FROM users WHERE email = 'requester@penflow.test') AND status = 'verified' ORDER BY id LIMIT 1");
+    const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = (SELECT id FROM users WHERE email = 'requester@penflow.test') AND status = 'approved' ORDER BY id LIMIT 1");
     assert.ok(target);
     const roe = await uploadRoe(client, target.id);
     roeId = roe.id;
@@ -893,7 +893,7 @@ test('another requester gets 404 for an owned ROE and its verification routes', 
   try {
     assert.equal((await owner.login('requester@penflow.test', demoPassword)).status, 200);
     assert.equal((await other.login('requester2@penflow.test', demoPassword)).status, 200);
-    const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = (SELECT id FROM users WHERE email = 'requester@penflow.test') AND status = 'verified' ORDER BY id LIMIT 1");
+    const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = (SELECT id FROM users WHERE email = 'requester@penflow.test') AND status = 'approved' ORDER BY id LIMIT 1");
     assert.ok(target);
     const roe = await uploadRoe(owner, target.id);
     roeId = roe.id;
@@ -937,7 +937,7 @@ test('run creation requires approval, verified targets and an active scope windo
   const client = new Client();
   assert.equal((await client.login('requester@penflow.test', demoPassword)).status, 200);
   const owner = await db.one<{ id: string }>("SELECT id FROM users WHERE email = 'requester@penflow.test'");
-  const targets = await db.query<{ id: string; url: string }>("SELECT id, url FROM targets WHERE owner_id = $1 AND status = 'verified' ORDER BY url", [owner?.id]);
+  const targets = await db.query<{ id: string; url: string }>("SELECT id, url FROM targets WHERE owner_id = $1 AND status = 'approved' ORDER BY url", [owner?.id]);
   assert.ok(owner);
   assert.ok(targets.length >= 2);
   const [target, outsideTarget] = targets;
@@ -1003,7 +1003,7 @@ test('lab mode is an admin-only approval setting', async () => {
   const targetUrl = 'http://127.0.0.1:3000';
   await db.run(
     'INSERT INTO targets (id, owner_id, url, label, verification_method, status, created_at) VALUES ($1, $2, $3, $4, $5, $6, NOW())',
-    [targetId, owner.id, targetUrl, 'Loopback lab target', 'Lab', 'verified'],
+    [targetId, owner.id, targetUrl, 'Loopback lab target', 'Lab', 'approved'],
   );
   const uploadPath = join(process.cwd(), 'data', 'roe-uploads');
   await mkdir(uploadPath, { recursive: true });
@@ -1067,7 +1067,7 @@ test('lab mode is an admin-only approval setting', async () => {
 
 test('admins can set lab mode but requesters cannot', async () => {
   const owner = await db.one<{ id: string }>("SELECT id FROM users WHERE email = 'requester@penflow.test'");
-  const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = $1 AND status = 'verified' ORDER BY id LIMIT 1", [owner?.id]);
+  const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = $1 AND status = 'approved' ORDER BY id LIMIT 1", [owner?.id]);
   assert.ok(owner);
   assert.ok(target);
   const roeId = await insertWorkflowRoe(owner.id, target.id, { status: 'ownership_pending' });
@@ -1096,7 +1096,7 @@ test('admin lab mode lets a rejected local ROE pass resubmission', async () => {
   labModeGate = true;
   validationResponse = { status: 'valid', reasons: [], targets: [] };
   const owner = await db.one<{ id: string }>("SELECT id FROM users WHERE email = 'requester@penflow.test'");
-  const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = $1 AND status = 'verified' ORDER BY id LIMIT 1", [owner?.id]);
+  const target = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = $1 AND status = 'approved' ORDER BY id LIMIT 1", [owner?.id]);
   assert.ok(owner && target);
   const roeId = await insertWorkflowRoe(owner.id, target.id, { status: 'rejected' });
   try {
@@ -1246,4 +1246,92 @@ test('a password longer than 72 bytes is rejected', async () => {
     acceptedTerms: true,
   });
   assert.equal(response.status, 400);
+});
+
+test('target requests are reviewed by admins only and gate ROE submission', async () => {
+  const previousValidation = validationResponse;
+  const restoreRunner = setValidatorRunner(mockedValidatorRunner);
+  validationResponse = { status: 'valid', reasons: [], targets: [] };
+  const requester = new Client();
+  const admin = new Client();
+  const reviewer = new Client();
+  const other = new Client();
+  const targetIds: string[] = [];
+  const roeIds: string[] = [];
+  try {
+    assert.equal((await requester.login('requester@penflow.test', demoPassword)).status, 200);
+    assert.equal((await admin.login('admin@penflow.test', demoPassword)).status, 200);
+    assert.equal((await reviewer.login('reviewer@penflow.test', demoPassword)).status, 200);
+    assert.equal((await other.login('requester2@penflow.test', demoPassword)).status, 200);
+
+    const created = await requester.request('/api/targets', 'POST', { url: 'http://127.0.0.1:3011', label: 'Review flow target', verificationMethod: 'dns' });
+    assert.equal(created.status, 201);
+    const createdBody = await created.json() as { target: { id: string; status: string } };
+    const targetId = createdBody.target.id;
+    targetIds.push(targetId);
+    assert.equal(createdBody.target.status, 'pending');
+
+    const pendingList = await admin.request('/api/admin/targets?status=pending');
+    assert.equal(pendingList.status, 200);
+    const pendingBody = await pendingList.json() as { targets: Array<{ id: string; owner_email: string }> };
+    assert.ok(pendingBody.targets.some((item) => item.id === targetId && item.owner_email === 'requester@penflow.test'));
+
+    assert.equal((await requester.request(`/api/admin/targets/${targetId}/approve`, 'POST', {})).status, 403);
+    assert.equal((await other.request(`/api/admin/targets/${targetId}/approve`, 'POST', {})).status, 403);
+    assert.equal((await reviewer.request(`/api/admin/targets/${targetId}/approve`, 'POST', {})).status, 403);
+    assert.equal((await requester.request(`/api/admin/targets/${targetId}/reject`, 'POST', { reason: 'self review' })).status, 403);
+
+    // A pending target cannot be used in an ROE.
+    assert.equal((await requester.requestForm('/api/roe', roeForm(targetId))).status, 400);
+
+    const approved = await admin.request(`/api/admin/targets/${targetId}/approve`, 'POST', {});
+    assert.equal(approved.status, 200, await approved.clone().text());
+    const stored = await db.one<{ status: string; reviewed_by: string | null; reviewed_at: Date | null; reject_reason: string | null }>(
+      'SELECT status, reviewed_by, reviewed_at, reject_reason FROM targets WHERE id = $1', [targetId],
+    );
+    assert.equal(stored?.status, 'approved');
+    assert.ok(stored?.reviewed_by);
+    assert.ok(stored?.reviewed_at);
+    assert.equal(stored?.reject_reason, null);
+    assert.equal((await admin.request(`/api/admin/targets/${targetId}/approve`, 'POST', {})).status, 409);
+
+    const approvedList = await requester.request('/api/targets/approved');
+    assert.equal(approvedList.status, 200);
+    const approvedBody = await approvedList.json() as { targets: Array<{ id: string }> };
+    assert.ok(approvedBody.targets.some((item) => item.id === targetId));
+    const otherList = await other.request('/api/targets/approved');
+    assert.ok(!((await otherList.json() as { targets: Array<{ id: string }> }).targets.some((item) => item.id === targetId)));
+
+    // An approved, owned target is accepted; another user's approved target is refused.
+    const roe = await uploadRoe(requester, targetId);
+    roeIds.push(roe.id);
+    const foreign = await db.one<{ id: string }>("SELECT id FROM targets WHERE owner_id = (SELECT id FROM users WHERE email = 'requester2@penflow.test') AND status = 'approved' LIMIT 1");
+    assert.ok(foreign);
+    assert.equal((await requester.requestForm('/api/roe', roeForm(foreign.id))).status, 403);
+
+    // Rejection records the reason and keeps the target out of ROE scope.
+    const second = await requester.request('/api/targets', 'POST', { url: 'http://127.0.0.1:3012', label: 'Rejected flow target', verificationMethod: 'dns' });
+    const secondId = (await second.json() as { target: { id: string } }).target.id;
+    targetIds.push(secondId);
+    assert.equal((await admin.request(`/api/admin/targets/${secondId}/reject`, 'POST', {})).status, 400);
+    const rejected = await admin.request(`/api/admin/targets/${secondId}/reject`, 'POST', { reason: 'This host is not in the agreed test scope.' });
+    assert.equal(rejected.status, 200, await rejected.clone().text());
+    const rejectedRow = await db.one<{ status: string; reject_reason: string | null; reviewed_at: Date | null }>(
+      'SELECT status, reject_reason, reviewed_at FROM targets WHERE id = $1', [secondId],
+    );
+    assert.equal(rejectedRow?.status, 'rejected');
+    assert.equal(rejectedRow?.reject_reason, 'This host is not in the agreed test scope.');
+    assert.ok(rejectedRow?.reviewed_at);
+    assert.equal((await admin.request(`/api/admin/targets/${secondId}/approve`, 'POST', {})).status, 409);
+    assert.equal((await requester.requestForm('/api/roe', roeForm(secondId))).status, 400);
+
+    const rejectedList = await admin.request('/api/admin/targets?status=rejected');
+    assert.ok(((await rejectedList.json()) as { targets: Array<{ id: string }> }).targets.some((item) => item.id === secondId));
+    assert.equal((await admin.request('/api/admin/targets?status=nonsense')).status, 400);
+  } finally {
+    validationResponse = previousValidation;
+    restoreRunner();
+    if (roeIds.length) await db.run('DELETE FROM roe_documents WHERE id = ANY($1::uuid[])', [roeIds]);
+    if (targetIds.length) await db.run('DELETE FROM targets WHERE id = ANY($1::uuid[])', [targetIds]);
+  }
 });

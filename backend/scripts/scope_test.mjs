@@ -75,7 +75,7 @@ check('targets created', Object.values(T).every(Boolean), JSON.stringify(T));
 if (!process.env.DATABASE_URL) { console.log('Set DATABASE_URL (backend/.env) or run this SQL yourself:\nUPDATE targets SET status=\'verified\' WHERE url LIKE \'http://127.0.0.1:300%\';'); process.exit(1); }
 const db = new pg.Client({ connectionString: process.env.DATABASE_URL }); await db.connect();
 console.log('Database:', new URL(process.env.DATABASE_URL).pathname.slice(1));
-await db.query("UPDATE targets SET status='verified' WHERE url = ANY($1) AND status='pending'", [Object.values(targetUrls)]);
+await db.query("UPDATE targets SET status='approved' WHERE url = ANY($1) AND status IN ('pending', 'verified')", [Object.values(targetUrls)]);
 
 // ---------- ROE flow ----------
 async function upload(c, file, targetId, json, win) {

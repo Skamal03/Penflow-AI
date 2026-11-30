@@ -177,7 +177,7 @@ export function DashboardPage() {
         <div>
           <span className="section-kicker">SAFE START</span>
           <h2>Permission before activity</h2>
-          <p className="small">A test needs a verified target and an approved Rules of Engagement (ROE) document with a scope token. The connected engine is not available in this build.</p>
+          <p className="small">A test needs an approved target and an approved Rules of Engagement (ROE) document with a scope token. The connected engine is not available in this build.</p>
         </div>
         <div className="hero-actions">
           <Link className="button button-secondary" to="/app/targets">Review targets</Link>
@@ -251,10 +251,10 @@ export function TargetsPage() {
     catch (caught) { setMessage((caught as Error).message); }
     finally { setDeleting(false); }
   }
-  return <><PageHeader eyebrow="WORKSPACE / TARGETS" title="Targets" detail="Register targets you own and prove control before requesting a test." action={<Link className="button button-secondary" to="/app/roe/new">Upload ROE</Link>} />
+  return <><PageHeader eyebrow="WORKSPACE / TARGETS" title="Targets" detail="Register targets you own, prove control, and wait for administrator approval before requesting a test." action={<Link className="button button-secondary" to="/app/roe/new">Upload ROE</Link>} />
     <section className="panel">
       <div className="panel-heading"><h2>Add a target</h2></div>
-      <p className="small">Add a website you own or are allowed to test. Choose one ownership proof method before the target can be used.</p>
+      <p className="small">Add a website you own or are allowed to test. Choose one ownership proof method; an administrator approves the target before it can be used in an ROE.</p>
       <form className="form-stack" onSubmit={addTarget}>
         <Field label="Target URL" name="target-url" type="url" required hint="Include http:// or https://. Restricted infrastructure is blocked." value={url} onChange={(e) => setUrl(e.target.value)} />
         <Field label="Target label" name="target-label" required value={label} onChange={(e) => setLabel(e.target.value)} />
@@ -279,7 +279,7 @@ export function TargetsPage() {
       {loading ? <LoadingState /> : error ? <ErrorState message={error} onRetry={reload} /> : !data?.targets.length ? <EmptyState title="No targets registered." /> : <div className="table-wrap"><table className="data-table"><thead><tr><th scope="col">Target</th><th scope="col">Verification</th><th scope="col">Status</th><th scope="col">Action</th></tr></thead><tbody>{data.targets.map((target) => <tr key={target.id}>
         <td data-label="Target"><strong>{target.label}</strong><br /><code>{target.url}</code></td>
         <td data-label="Verification">{target.verification_method}</td>
-        <td data-label="Status"><StatusBadge value={target.status} /></td>
+        <td data-label="Status"><StatusBadge value={target.status} />{target.reject_reason && <div className="small">Reason: {target.reject_reason}</div>}{target.reviewed_at && <div className="small">Reviewed {new Date(target.reviewed_at).toLocaleString()}</div>}</td>
         <td data-label="Action">
           {target.status === 'pending' && <div className="hero-actions">
             <Button variant="quiet" onClick={() => void verify(target.id)}>Re-check proof</Button>
@@ -299,7 +299,7 @@ function dateTimeLocalValue(date: Date): string {
 }
 
 export function RoeNewPage() {
-  const { data, loading, error, reload } = useApi<{ targets: Target[] }>('/targets');
+  const { data, loading, error, reload } = useApi<{ targets: Target[] }>('/targets/approved');
   const roeList = useApi<{ roes: Roe[] }>('/roe');
   const toolList = useApi<{ tools: string[] }>('/roe/tools');
   const navigate = useNavigate();
@@ -317,11 +317,10 @@ export function RoeNewPage() {
     const target = firstInvalid === 'targets' ? document.querySelector<HTMLInputElement>('input[name="targetIds"]') : document.getElementById(firstInvalid) as HTMLInputElement | null;
     target?.focus();
   }, [fieldErrors]);
-  function toggleTarget(id: string) { setTargetIds((ids) => ids.includes(id) ? ids.filter((item) => item !== id) : [...ids, id]); }
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setErrorMessage(''); setFieldErrors({});
     if (!file) { setFieldErrors({ document: 'Choose a PDF or DOCX document.' }); return; }
-    if (!targetIds.length) { setFieldErrors({ targets: 'Choose at least one verified target.' }); return; }
+    if (!targetIds.length) { setFieldErrors({ targets: 'Choose an approved target.' }); return; }
     if (!allowedTools.length) { setFieldErrors({ allowedTools: 'Choose at least one allowed tool.' }); return; }
     if (!startTime || !endTime || !Number.isFinite(Date.parse(startTime)) || !Number.isFinite(Date.parse(endTime))) {
       setFieldErrors({ startTime: 'Provide a valid authorization window.' });
@@ -345,7 +344,7 @@ export function RoeNewPage() {
     {loading ? <LoadingState /> : error ? <ErrorState message={error} onRetry={reload} /> : <form className="form-stack section-block" onSubmit={submit} noValidate>
       {errorMessage && <div className="error-summary" role="alert" aria-live="polite">{errorMessage}</div>}
       <div className="field"><label htmlFor="roe-document">ROE document <span className="required-word">required · PDF or DOCX · max 5 MB</span></label><input id="roe-document" name="document" type="file" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" onChange={(event) => setFile(event.target.files?.[0] ?? null)} aria-describedby={fieldErrors.document ? 'document-error' : undefined} />{fieldErrors.document && <p className="field-error" id="document-error">{fieldErrors.document}</p>}</div>
-      <fieldset className="panel"><legend>Verified targets <span className="required-word">required</span></legend><p className="small">Only verified targets can be included in this ROE.</p>{(data?.targets ?? []).filter((target) => target.status === 'verified').map((target) => <Checkbox key={target.id} id={`target-${target.id}`} name="targetIds" checked={targetIds.includes(target.id)} onChange={() => toggleTarget(target.id)} label={<>{target.label} · <code>{target.url}</code></>} />)}{fieldErrors.targets && <p className="field-error">{fieldErrors.targets}</p>}</fieldset>
+      <fieldset className="panel"><legend>Approved target <span className="required-word">required</span></legend><p className="small">Only targets an administrator has approved are listed here. Pending and rejected targets cannot be included in an ROE.</p>{!(data?.targets ?? []).length ? <p className="small">No approved targets yet. <Link to="/app/targets">Add a target</Link> and wait for administrator approval.</p> : <div className="field"><label htmlFor="roe-target">Target</label><select id="roe-target" name="targetIds" value={targetIds[0] ?? ''} onChange={(event) => setTargetIds(event.target.value ? [event.target.value] : [])}><option value="">Choose an approved target</option>{(data?.targets ?? []).map((target) => <option key={target.id} value={target.id}>{target.label} — {target.url}</option>)}</select></div>}{fieldErrors.targets && <p className="field-error">{fieldErrors.targets}</p>}</fieldset>
       <fieldset className="panel"><legend>Allowed tools <span className="required-word">required</span></legend>{toolList.loading ? <LoadingState label="Loading engine tools" /> : toolList.error ? <p className="field-error">{toolList.error}</p> : (toolList.data?.tools ?? []).map((tool) => <Checkbox key={tool} name="allowedTools" checked={allowedTools.includes(tool)} onChange={() => setAllowedTools((current) => current.includes(tool) ? current.filter((item) => item !== tool) : [...current, tool])} label={tool} />)}{fieldErrors.allowedTools && <p className="field-error">{fieldErrors.allowedTools}</p>}</fieldset>
       <div className="field"><label htmlFor="startTime">Authorization starts <span className="required-word">required</span></label><input id="startTime" type="datetime-local" required value={startTime} onChange={(event) => setStartTime(event.target.value)} />{fieldErrors.startTime && <p className="field-error">{fieldErrors.startTime}</p>}</div>
       <div className="field"><label htmlFor="endTime">Authorization ends <span className="required-word">required</span></label><input id="endTime" type="datetime-local" required value={endTime} onChange={(event) => setEndTime(event.target.value)} /></div>
@@ -424,12 +423,12 @@ export function RoeStatusPage() {
   const reasons = parseJsonArray(roe.reasons_json);
   const roeTargetIds = parseJsonArray(roe.target_ids_json);
   const step = roeStep(status);
-  const selectedTargetRecord = targetData?.targets.find((target) => roeTargetIds.includes(target.id) && target.url === selectedTarget && target.status === 'verified');
+  const selectedTargetRecord = targetData?.targets.find((target) => roeTargetIds.includes(target.id) && target.url === selectedTarget && target.status === 'approved');
   const selectedPolicy = (policies.data?.policies ?? []).find((policy) => policy.id === selectedPolicyId);
   const selectedPolicyRecord = selectedPolicy && selectedPolicy.status === 'active' && selectedPolicy.target_id === selectedTargetRecord?.id ? selectedPolicy : undefined;
   async function buildPolicy() {
     if (!selectedTargetRecord) {
-      setRunError('Choose a verified target attached to this ROE.');
+      setRunError('Choose an approved target attached to this ROE.');
       return;
     }
     setStartingRun(true);
@@ -460,7 +459,7 @@ export function RoeStatusPage() {
   }
   async function startRun() {
     if (!selectedTargetRecord || !selectedPolicyRecord) {
-      setRunError('Choose a verified target and approve its active scope policy.');
+      setRunError('Choose an approved target and approve its active scope policy.');
       return;
     }
     setStartingRun(true);
@@ -787,6 +786,80 @@ export function ReviewQueuePage() {
       title="Reject this ROE?"
       description={rejecting ? `Reject ${rejecting.file_name}? The requester can resubmit after addressing your reason: ${notes[rejecting.id]?.trim() ?? ''}` : ''}
       confirmLabel="Reject ROE"
+      destructive
+      busy={Boolean(busy)}
+      onCancel={() => setRejecting(null)}
+      onConfirm={() => { if (rejecting) void decide(rejecting, 'reject'); }}
+    />
+  </>;
+}
+
+export function AdminTargetRequestsPage() {
+  type TargetRequest = Target & { owner_id: string; owner_name: string; owner_email: string; reviewer_name: string | null };
+  const [statusFilter, setStatusFilter] = useState('pending');
+  const { data, loading, error, reload } = useApi<{ targets: TargetRequest[] }>(`/admin/targets?status=${statusFilter}`);
+  const [reasons, setReasons] = useState<Record<string, string>>({});
+  const [messages, setMessages] = useState<Record<string, string>>({});
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState('');
+  const [rejecting, setRejecting] = useState<TargetRequest | null>(null);
+  const reviewable = (target: TargetRequest) => target.status === 'pending' || target.status === 'verified';
+
+  async function decide(target: TargetRequest, decision: 'approve' | 'reject') {
+    const reason = reasons[target.id]?.trim() ?? '';
+    if (decision === 'reject' && !reason) {
+      setMessages((current) => ({ ...current, [target.id]: 'Provide a reason before rejecting this target.' }));
+      setRejecting(null);
+      return;
+    }
+    setBusy(target.id); setMessages((current) => ({ ...current, [target.id]: '' })); setNotice('');
+    try {
+      await api.post(`/admin/targets/${encodeURIComponent(target.id)}/${decision}`, decision === 'reject' ? { reason } : {});
+      setNotice(`${target.url}: ${decision === 'approve' ? 'approved' : 'rejected'}.`);
+      setReasons((current) => ({ ...current, [target.id]: '' }));
+      setRejecting(null);
+      reload();
+    } catch (caught) { setMessages((current) => ({ ...current, [target.id]: (caught as Error).message })); }
+    finally { setBusy(''); }
+  }
+  function requestReject(target: TargetRequest) {
+    if (!reasons[target.id]?.trim()) {
+      setMessages((current) => ({ ...current, [target.id]: 'Provide a reason before rejecting this target.' }));
+      return;
+    }
+    setRejecting(target);
+  }
+
+  return <>
+    <PageHeader eyebrow="STAFF / TARGET REQUESTS" title="Target requests" detail="Approve or reject requester targets. Only approved targets can be used in an ROE." />
+    <section className="panel" aria-label="Target request filters">
+      <label className="field"><span>Status</span><select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}><option value="pending">Pending review</option><option value="verified">Ownership verified</option><option value="approved">Approved</option><option value="rejected">Rejected</option><option value="blocked">Blocked</option><option value="all">All targets</option></select></label>
+    </section>
+    {notice && <Alert tone="success" role="status">{notice}</Alert>}
+    {loading ? <LoadingState label="Loading target requests" /> : error ? <ErrorState message={error} onRetry={reload} /> : !data?.targets.length ? <EmptyState title="No targets match this filter." /> : data.targets.map((target) => {
+      const reasonId = `target-reject-${target.id}`;
+      return <article className="panel" key={target.id}>
+        <div className="panel-heading">
+          <div><h2>{target.label}</h2><p className="small">{target.owner_name} · {target.owner_email} · <code>{target.url}</code></p></div>
+          <StatusBadge value={target.status} />
+        </div>
+        <p className="small">Ownership proof: {target.verification_method}{target.reviewed_at ? ` · Reviewed ${new Date(target.reviewed_at).toLocaleString()}` : ''}{target.reviewer_name ? ` by ${target.reviewer_name}` : ''}</p>
+        {target.reject_reason && <Alert tone="warning">Reason: {target.reject_reason}</Alert>}
+        {reviewable(target) && <>
+          <label className="field" htmlFor={reasonId}><span>Rejection reason <span className="required-word">required to reject</span></span><textarea id={reasonId} maxLength={1000} value={reasons[target.id] ?? ''} onChange={(event) => setReasons((current) => ({ ...current, [target.id]: event.target.value }))} /></label>
+          <div className="hero-actions">
+            <Button disabled={Boolean(busy)} onClick={() => void decide(target, 'approve')}>Approve</Button>
+            <Button variant="danger" disabled={Boolean(busy)} onClick={() => requestReject(target)}>Reject</Button>
+          </div>
+        </>}
+        {messages[target.id] && <Alert tone="danger" role="alert">{messages[target.id]}</Alert>}
+      </article>;
+    })}
+    <ConfirmDialog
+      open={Boolean(rejecting)}
+      title="Reject this target?"
+      description={rejecting ? `Reject ${rejecting.url}? The requester will see: ${reasons[rejecting.id]?.trim() ?? ''}` : ''}
+      confirmLabel="Reject target"
       destructive
       busy={Boolean(busy)}
       onCancel={() => setRejecting(null)}

@@ -131,7 +131,7 @@ class PolicyClient:
         now = datetime.now(expiry.tzinfo)
         if expiry <= now or start > now or end <= now or end > expiry:
             raise PolicyLoadError("The current run is outside the policy authorization window.")
-        if payload.get("target_status") != "verified":
+        if payload.get("target_status") not in {"verified", "approved"}:
             raise PolicyLoadError("The bound target is no longer verified.")
         return payload
 

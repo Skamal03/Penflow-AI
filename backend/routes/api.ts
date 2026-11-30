@@ -175,8 +175,8 @@ async function getOwnerValidationInput(ownerId: string, targetIds: string[], all
   if (targets.some((target) => target.owner_id !== ownerId)) {
     throw new RoeInputError(403, 'You can only submit an ROE for targets you own.');
   }
-  if (targets.some((target) => target.status !== 'verified')) {
-    throw new RoeInputError(400, 'Every selected target must be verified before you can submit an ROE.');
+  if (targets.some((target) => target.status !== 'approved')) {
+    throw new RoeInputError(400, 'Every selected target must be approved by an administrator before you can submit an ROE.');
   }
   return {
     targets: targetIds.map((id) => targets.find((target) => target.id === id)!.url),
@@ -436,6 +436,10 @@ router.get('/dashboard', requireRole('requester'), route(async (req, res) => {
   res.json({ runs, reports, targetCount: targets?.count ?? 0, plan, scansUsed: used?.count ?? 0 });
 }));
 
+router.get('/targets/approved', requireRole('requester'), route(async (req, res) => {
+  res.json({ targets: await query("SELECT id, url, label, status FROM targets WHERE owner_id = $1 AND status = 'approved' ORDER BY label", [req.user!.id]) });
+}));
+
 router.get('/targets', requireRole('requester'), route(async (req, res) => {
   res.json({ targets: await query('SELECT * FROM targets WHERE owner_id = $1 ORDER BY created_at DESC', [req.user!.id]) });
 }));
@@ -479,6 +483,7 @@ router.post('/targets/:id/verification', requireRole('requester'), route(async (
   const target = await one<{ id: string; url: string; status: string }>('SELECT id, url, status FROM targets WHERE id = $1 AND owner_id = $2', [req.params.id, req.user!.id]);
   if (!target) { res.sendStatus(404); return; }
   if (target.status === 'blocked') { res.status(409).json({ error: 'This target cannot be verified.' }); return; }
+  if (['approved', 'rejected'].includes(target.status)) { res.status(409).json({ error: 'This target has already been reviewed. Its ownership proof can no longer be changed.' }); return; }
   if (target.status === 'verified') { res.json({ message: 'Target ownership is already verified.', status: 'verified' }); return; }
   const requestedMethod = req.body?.method;
   if (typeof requestedMethod !== 'string' || !['dns', 'file', 'meta'].includes(requestedMethod)) {
@@ -503,6 +508,7 @@ router.post('/targets/:id/verify', requireRole('requester'), route(async (req, r
   const target = await one<{ id: string; url: string; status: string; verification_token: string | null }>('SELECT * FROM targets WHERE id = $1 AND owner_id = $2', [req.params.id, req.user!.id]);
   if (!target) { res.sendStatus(404); return; }
   if (target.status === 'blocked') { res.status(409).json({ error: 'This target cannot be verified.' }); return; }
+  if (['approved', 'rejected'].includes(target.status)) { res.status(409).json({ error: 'This target has already been reviewed. Its ownership proof can no longer be changed.' }); return; }
   if (target.status === 'verified') { res.json({ message: 'Target ownership is already verified.', status: target.status }); return; }
   if (!target.verification_token) { res.status(409).json({ error: 'Issue a verification proof before re-checking ownership.' }); return; }
   let result: Awaited<ReturnType<typeof checkOwnership>>;
@@ -599,8 +605,8 @@ router.post('/roe', requireVerified, requireRole('requester'), upload.single('do
     res.status(403).json({ error: 'You can only submit an ROE for targets you own.' });
     return;
   }
-  if (targets.some((target) => target.status !== 'verified')) {
-    res.status(400).json({ error: 'Every selected target must be verified before you can submit an ROE.' });
+  if (targets.some((target) => target.status !== 'approved')) {
+    res.status(400).json({ error: 'Every selected target must be approved by an administrator before you can submit an ROE.' });
     return;
   }
   mkdirSync(uploadDir, { recursive: true });
@@ -724,8 +730,8 @@ router.post('/roe/:id/policy', requireVerified, requireRole('requester', 'admin'
     [req.body.targetId, roe.owner_id],
   );
   if (!target) { res.sendStatus(404); return; }
-  if (target.status !== 'verified') {
-    res.status(409).json({ error: 'The ROE target is no longer verified.' });
+  if (target.status !== 'approved') {
+    res.status(409).json({ error: 'The ROE target is no longer approved.' });
     return;
   }
   const scope = parseStoredRoeScope(roe.scope_json);
@@ -1164,8 +1170,8 @@ router.post('/runs', requireVerified, requireRole('requester'), route(async (req
     res.status(409).json({ error: 'Choose a target included in this ROE.' });
     return;
   }
-  if (selectedTarget.status !== 'verified') {
-    res.status(409).json({ error: 'The selected target is not a verified target in this ROE.' });
+  if (selectedTarget.status !== 'approved') {
+    res.status(409).json({ error: 'The selected target is not an approved target in this ROE.' });
     return;
   }
   const policy = await one<{ id: string; target_id: string; status: string; expires_at: Date; policy_json: { selected_tools?: unknown[]; time_window?: { start?: string; end?: string }; target?: { lab_mode?: boolean } } }>(
@@ -1191,12 +1197,12 @@ router.post('/runs', requireVerified, requireRole('requester'), route(async (req
     res.status(409).json({ error: 'The scope policy does not match the ROE lab setting. Build and approve a new policy.' });
     return;
   }
-  const verifiedTargets = await query<{ id: string }>(
-    "SELECT id FROM targets WHERE id = ANY($1::uuid[]) AND owner_id = $2 AND status = 'verified'",
+  const approvedTargets = await query<{ id: string }>(
+    "SELECT id FROM targets WHERE id = ANY($1::uuid[]) AND owner_id = $2 AND status = 'approved'",
     [targetIds, req.user!.id],
   );
-  if (verifiedTargets.length !== targetIds.length) {
-    res.status(409).json({ error: 'Every target in the ROE must be a verified target before a run can start.' });
+  if (approvedTargets.length !== targetIds.length) {
+    res.status(409).json({ error: 'Every target in the ROE must be an approved target before a run can start.' });
     return;
   }
   if (activeEngineRunCount() >= 2) {
@@ -1388,6 +1394,64 @@ router.post('/dev/role-switch', route(async (req, res) => {
   await createSession(nextUser, { ip: ipOf(req), userAgent: agentOf(req) }, res);
   await audit(req.user!.id, req.user!.role, 'development_role_switch', role, 'Development control re-issued the session for a seeded account.');
   res.json({ user: safeUser(nextUser) });
+}));
+
+const targetReviewStatuses = ['pending', 'verified', 'approved', 'rejected', 'blocked', 'all'] as const;
+
+async function loadReviewableTarget(id: string): Promise<{ id: string; url: string; owner_id: string; status: string } | null> {
+  return (await one<{ id: string; url: string; owner_id: string; status: string }>('SELECT id, url, owner_id, status FROM targets WHERE id = $1', [id])) ?? null;
+}
+
+router.get('/admin/targets', requireRole('admin'), route(async (req, res) => {
+  const requested = typeof req.query.status === 'string' ? req.query.status : 'pending';
+  if (!(targetReviewStatuses as readonly string[]).includes(requested)) {
+    res.status(400).json({ error: `status must be one of: ${targetReviewStatuses.join(', ')}.` });
+    return;
+  }
+  res.json({
+    targets: await query(`SELECT t.id, t.owner_id, t.url, t.label, t.status, t.verification_method, t.created_at,
+        t.reviewed_by, t.reviewed_at, t.reject_reason,
+        u.display_name AS owner_name, u.email AS owner_email, r.display_name AS reviewer_name
+      FROM targets t
+      JOIN users u ON u.id = t.owner_id
+      LEFT JOIN users r ON r.id = t.reviewed_by
+      WHERE ($1 = 'all' OR t.status = $1)
+      ORDER BY t.created_at DESC`, [requested]),
+  });
+}));
+
+router.post('/admin/targets/:id/approve', requireRole('admin'), route(async (req, res) => {
+  const target = await loadReviewableTarget(typeof req.params.id === 'string' ? req.params.id : '');
+  if (!target) { res.sendStatus(404); return; }
+  if (!['pending', 'verified'].includes(target.status)) {
+    res.status(409).json({ error: `This target is already ${target.status}. Only targets awaiting review can be approved.` });
+    return;
+  }
+  const changed = await run(
+    "UPDATE targets SET status = 'approved', reviewed_by = $1, reviewed_at = $2, reject_reason = NULL WHERE id = $3 AND status IN ('pending', 'verified')",
+    [req.user!.id, now(), target.id],
+  );
+  if (!changed) { res.status(409).json({ error: 'This target was reviewed by another administrator. Reload the list.' }); return; }
+  await audit(target.owner_id, 'admin', 'target_approved', target.id, `Target ${target.url} approved for ROE scope.`);
+  res.json({ target: await one('SELECT id, owner_id, url, label, status, verification_method, reviewed_by, reviewed_at, reject_reason, created_at FROM targets WHERE id = $1', [target.id]) });
+}));
+
+router.post('/admin/targets/:id/reject', requireRole('admin'), route(async (req, res) => {
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 1000) : '';
+  if (!reason) { res.status(400).json({ error: 'Provide a reason so the requester knows why the target was rejected.' }); return; }
+  const target = await loadReviewableTarget(typeof req.params.id === 'string' ? req.params.id : '');
+  if (!target) { res.sendStatus(404); return; }
+  if (!['pending', 'verified'].includes(target.status)) {
+    res.status(409).json({ error: `This target is already ${target.status}. Only targets awaiting review can be rejected.` });
+    return;
+  }
+  const changed = await run(
+    "UPDATE targets SET status = 'rejected', reviewed_by = $1, reviewed_at = $2, reject_reason = $3 WHERE id = $4 AND status IN ('pending', 'verified')",
+    [req.user!.id, now(), reason, target.id],
+  );
+  if (!changed) { res.status(409).json({ error: 'This target was reviewed by another administrator. Reload the list.' }); return; }
+  await audit(target.owner_id, 'admin', 'target_rejected', target.id, `Target ${target.url} rejected: ${reason}`);
+  res.json({ target: await one('SELECT id, owner_id, url, label, status, verification_method, reviewed_by, reviewed_at, reject_reason, created_at FROM targets WHERE id = $1', [target.id]) });
 }));
 
 router.get('/admin/users', requireRole('admin'), route(async (_req, res) => {

@@ -54,7 +54,7 @@ router.get('/runs/:id/scope-policy', async (req, res, next) => {
     if (!row) { res.sendStatus(404); return; }
     if (row.run_status !== 'running' || !row.policy_id || !row.target_id
       || row.roe_status !== 'approved' || !row.scope_token
-      || row.target_status !== 'verified'
+      || row.target_status !== 'approved'
       || row.policy_status !== 'active' || !row.policy_json || !row.policy_hash
       || !row.expires_at || row.expires_at.getTime() <= Date.now()
       || row.policy_json.policy_hash !== row.policy_hash) {

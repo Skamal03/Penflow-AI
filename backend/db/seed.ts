@@ -44,11 +44,11 @@ export async function seed(client: PoolClient): Promise<void> {
   }
 
   const addTarget = 'INSERT INTO targets (id, owner_id, url, label, verification_method, status, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)';
-  await client.query(addTarget, [juice, ayesha, 'http://localhost:3000', 'OWASP Juice Shop', 'DNS TXT', 'verified', created]);
-  await client.query(addTarget, [dvwa, ayesha, 'http://localhost:8080', 'DVWA', 'File upload', 'verified', created]);
+  await client.query(addTarget, [juice, ayesha, 'http://localhost:3000', 'OWASP Juice Shop', 'DNS TXT', 'approved', created]);
+  await client.query(addTarget, [dvwa, ayesha, 'http://localhost:8080', 'DVWA', 'File upload', 'approved', created]);
   await client.query(addTarget, [staging, ayesha, 'https://staging.example-client.test', 'Client staging environment', 'DNS TXT', 'pending', created]);
   await client.query(addTarget, [blocked, ayesha, 'https://government.example.test', 'Restricted infrastructure', 'Not eligible', 'blocked', created]);
-  await client.query(addTarget, [bilalTarget, bilal, 'http://localhost:3000', 'Bilal lab target', 'DNS TXT', 'verified', created]);
+  await client.query(addTarget, [bilalTarget, bilal, 'http://localhost:3000', 'Bilal lab target', 'DNS TXT', 'approved', created]);
 
   const addRoe = `INSERT INTO roe_documents
     (id, owner_id, file_name, target_ids_json, scope_json, attestation, status, automated_decision, confidence, reasons_json, reviewer_id, decision, note, decided_at, scope_token, scope_token_issued_at, uploaded_at)

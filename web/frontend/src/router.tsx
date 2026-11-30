@@ -5,7 +5,7 @@ import { useSession } from './lib/session';
 import type { Role } from './lib/types';
 import { ForgotPasswordPage, LoginPage, ResetPasswordPage, SignupPage, VerifyEmailPage } from './pages/AuthPages';
 import {
-  AdminPage, BillingPage, DashboardPage, FindingsPage, ReportViewPage, ReportsPage,
+  AdminPage, AdminTargetRequestsPage, BillingPage, DashboardPage, FindingsPage, ReportViewPage, ReportsPage,
   ReviewQueuePage, RoeNewPage, RoeStatusPage, RunMonitorPage, RunsPage, SettingsPage, TargetsPage,
 } from './pages/AppPages';
 import { LegalPage } from './pages/LegalPages';
@@ -70,6 +70,7 @@ function RouteFocus() {
       '/admin/audit-log': 'Audit log · PenflowAI',
       '/admin/scope-policies': 'Scope policies · PenflowAI',
       '/admin/roes': 'ROE documents · PenflowAI',
+      '/admin/targets': 'Target requests · PenflowAI',
       '/login': 'Log in · PenflowAI',
       '/signup': 'Sign up · PenflowAI',
       '/forgot-password': 'Forgot password · PenflowAI',
@@ -143,6 +144,7 @@ export function AppRouter() {
         <Route path="/admin/audit-log" element={<RoleGate roles={['admin']}><AdminPage kind="audit-log" /></RoleGate>} />
         <Route path="/admin/scope-policies" element={<RoleGate roles={['admin']}><AdminPage kind="scope-policies" /></RoleGate>} />
         <Route path="/admin/roes" element={<RoleGate roles={['admin']}><AdminPage kind="roes" /></RoleGate>} />
+        <Route path="/admin/targets" element={<RoleGate roles={['admin']}><AdminTargetRequestsPage /></RoleGate>} />
         <Route path="/admin/plan-requests" element={<RoleGate roles={['admin']}><AdminPage kind="plan-requests" /></RoleGate>} />
       </Route>
     </Route>

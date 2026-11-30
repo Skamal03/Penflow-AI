@@ -395,6 +395,7 @@ const navIconMap: Record<string, string> = {
   '/admin/audit-log': 'audit',
   '/admin/scope-policies': 'shield',
   '/admin/roes': 'roe',
+  '/admin/targets': 'targets',
   '/review': 'queue',
 };
 
@@ -408,7 +409,7 @@ export function AppShell({ children }: { children?: ReactNode }) {
     : user?.role === 'reviewer'
       ? [['/review', 'Review queue']]
       : user?.role === 'admin'
-              ? [['/review', 'Review queue'], ['/admin/roes', 'ROE documents'], ['/admin/users', 'Users'], ['/admin/tools', 'Tools'], ['/admin/models', 'Models'], ['/admin/scope-policies', 'Scope policies'], ['/admin/audit-log', 'Audit log'], ['/admin/plan-requests', 'Plan requests']]
+              ? [['/review', 'Review queue'], ['/admin/roes', 'ROE documents'], ['/admin/targets', 'Target requests'], ['/admin/users', 'Users'], ['/admin/tools', 'Tools'], ['/admin/models', 'Models'], ['/admin/scope-policies', 'Scope policies'], ['/admin/audit-log', 'Audit log'], ['/admin/plan-requests', 'Plan requests']]
         : [];
 
   async function leave() {

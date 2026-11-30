@@ -76,7 +76,12 @@ e:\PENFLOW AI\
 │   │       ├── 006_roe_validation.sql
 │   │       ├── 007_report_generated_at.sql
 │   │       ├── 008_scope_policies.sql # Versioned policies, run bindings, and tool-call audit log
-│   │       └── 009_scope_tool_settings.sql # Admin-controlled enabled tool catalog
+│   │       ├── 009_scope_tool_settings.sql # Admin-controlled enabled tool catalog
+│   │       ├── 010_run_status_cancelled.sql
+│   │       ├── 011_model_settings.sql
+│   │       ├── 012_roe_under_review.sql
+│   │       ├── 013_scope_policy_superseded.sql
+│   │       └── 014_target_review.sql # Target status values + reviewed_by / reviewed_at / reject_reason
 │   ├── scope-guard/
 │   │   └── policy-client.ts     # Invokes and validates the Python policy builder
 │   ├── roe/validator-client.ts  # Bridge to Python ROE validator
@@ -148,7 +153,7 @@ e:\PENFLOW AI\
 │       │   │   └── types.ts     # TypeScript types
 │       │   ├── data/            # sample-report.json/.ts — mock report.json for the engine report page
 │       │   ├── pages/
-│       │   │   ├── AppPages.tsx      # Dashboard, Targets, ROE, Runs, Findings, Reports, Billing, Settings, Review, Admin
+│       │   │   ├── AppPages.tsx      # Dashboard, Targets, ROE, Runs, Findings, Reports, Billing, Settings, Review, Admin, Target requests
 │       │   │   ├── ReportPage.tsx    # Engine report page (/app/reports/engine) from report.json
 │       │   │   ├── AuthPages.tsx     # Login, Signup, ForgotPassword, ResetPassword, VerifyEmail
 │       │   │   ├── PublicPages.tsx   # Home, How it works, Features, Pricing, Waitlist, About, Contact
@@ -329,11 +334,51 @@ findings = guard.run("nmap", {"target_url": "http://127.0.0.1:3000"})
 
 ### Database
 
-- **Backend**: PostgreSQL. Connection via `pg` npm package. Pool size: 10. Auto-migrates on startup via 9 SQL migration files (001–009).
+- **Backend**: PostgreSQL. Connection via `pg` npm package. Pool size: 10. Auto-migrates on startup via 14 SQL migration files (001–014).
 - **Tables**: `users`, `sessions`, `login_attempts`, `targets`, `roe_documents`, `runs`, `findings`, `reports`, `audit_events`, `waitlist`, `plan_change_requests`, `password_reset_tokens`, `email_tokens`, `schema_migrations`, plus scope-policy, tool-call audit and admin tool-settings tables (migrations 008–009) and report/ROE-validation columns (005–007)
 - **Roles**: `requester` (default), `reviewer`, `admin`
 - **Auth**: bcrypt cost 12; HS256 JWTs (custom, no library); httpOnly cookies; refresh token rotation with reuse detection (revokes all sessions); account lockout after 5 failed logins (15 min)
 - **SQLite file** at `backend/data/penflow.db` — appears to be a leftover artifact; real database is Postgres
+
+### Target verification flow (built Nov 30 2026)
+
+A requester adds a target, proves ownership, and an administrator approves it before it can be used in an ROE.
+
+**`targets.status` values** (migration `014_target_review.sql` widens the old `('verified','pending','blocked')` check):
+
+| Status | Meaning | Set by |
+|---|---|---|
+| `pending` | Added, ownership proof not yet confirmed | `POST /api/targets` |
+| `verified` | Ownership proof matched; waiting for an administrator | `POST /api/targets/:id/verify` |
+| `approved` | Administrator accepted the target; the only status usable in an ROE, policy, or run | `POST /api/admin/targets/:id/approve` |
+| `rejected` | Administrator refused it; `reject_reason` is shown to the owner | `POST /api/admin/targets/:id/reject` |
+| `blocked` | Restricted host detected at creation; never reviewable | `POST /api/targets` |
+
+**New columns (migration 014):** `reviewed_by UUID → users(id) ON DELETE SET NULL`, `reviewed_at TIMESTAMPTZ`, `reject_reason TEXT`, plus index `targets_status_idx (status, created_at DESC)`.
+
+**Who can do what:** requesters add/list/delete only their own targets and issue/re-check ownership proofs; only `admin` can approve or reject. Approval/rejection is allowed only from `pending` or `verified`; re-reviewing an already `approved`/`rejected` target returns `409`. Ownership proofs can no longer be re-issued once a target is reviewed (`409`). Every decision writes `audit_events` (`target_approved` / `target_rejected`).
+
+**Endpoints:**
+
+| Method | Path | Role | Purpose |
+|---|---|---|---|
+| GET | `/api/targets` | requester | All of the caller's targets, any status (drives the Targets page) |
+| GET | `/api/targets/approved` | requester | Only the caller's `approved` targets (drives the ROE target dropdown) |
+| POST | `/api/targets` | requester (verified email) | Adds a target as `pending` (or `blocked` for restricted hosts) |
+| POST | `/api/targets/:id/verification` | requester | Re-issues an ownership proof; refused after review |
+| POST | `/api/targets/:id/verify` | requester | Re-checks the proof; `pending → verified` |
+| DELETE | `/api/targets/:id` | requester | Deletes an unreferenced target |
+| GET | `/api/admin/targets?status=pending\|verified\|approved\|rejected\|blocked\|all` | admin | Target requests with owner and reviewer names (default `pending`) |
+| POST | `/api/admin/targets/:id/approve` | admin | Sets `status='approved'`, `reviewed_by`, `reviewed_at`, clears `reject_reason` |
+| POST | `/api/admin/targets/:id/reject` | admin | Requires `{ reason }`; sets `status='rejected'` plus review columns |
+
+**Rule enforcement (backend, not only UI):** `POST /api/roe`, `POST /api/roe/:id/submit`, policy generation, and run creation all require every selected target to be `approved` **and** owned by the caller (`400` for a non-approved target, `403` for someone else's). `backend/routes/internal.ts` also requires `target_status = 'approved'` before it serves a run's Scope Guard policy.
+
+**Frontend:** `/app/targets` shows each target's review status, reviewer timestamp, and rejection reason; `/app/roe/new` lists only approved targets in a single `<select>`; `/admin/targets` (`AdminTargetRequestsPage` in `AppPages.tsx`) lists requests by status with approve/reject actions and a rejection-reason box plus confirm dialog.
+
+**Tests:** `backend/tests/auth.test.ts` → “target requests are reviewed by admins only and gate ROE submission” covers add-as-pending, admin list, non-admin 403, approve columns, duplicate review 409, reject reason, approved-only requester list, ROE blocked for pending/rejected targets, ROE allowed for an approved target, and 403 for another user's target. Run the suite with a disposable database: `cd backend && npm test` (needs `TEST_DATABASE_URL` in `backend/.env`; sets `NODE_ENV=test` so rate limits are bypassed).
+
+**Known gaps:** approval and ownership proof are independent — an administrator can approve a `pending` target that has not been ownership-verified (the admin list shows the proof method so they can see this). There is no “reopen” or edit-decision path for a reviewed target and no requester-facing notification when a decision is made; a rejected requester has to add a new target.
 
 ---
 
@@ -478,6 +523,7 @@ Goal: the engine's `report.json` becomes the single stored artefact, linked to t
 - **Backend — Auth system**: full auth stack done: registration, email verification, login with lockout, JWT access + refresh tokens, session management, password reset, rate limiting, RBAC, CSRF protection, security headers, audit logging. 4 DB migrations applied. Email verification and password reset: implemented, not verified end-to-end.
 - **Backend — ROE workflow**: migration 006, Python validator bridge, validation/submission, per-target ownership verification, reviewer decisions, admin lab-mode/revocation controls, and run gating are implemented. The frontend now collects tools and authorization windows and limits run targets to approved ROE scope. Typechecks and isolated bridge tests pass; DB-backed workflow tests require `TEST_DATABASE_URL` and were not run.
 - **Backend — API endpoints**: targets, ROE documents (upload + manual review queue), runs (simulated), findings, reports, billing (simulated), admin views all wired.
+- **Backend — target approval workflow**: requester targets move `pending → verified → approved|rejected`; admin-only list/approve/reject endpoints with `reviewed_by`/`reviewed_at`/`reject_reason`, and ROE/policy/run creation gated on `approved` + owned. See “Target verification flow” in section 6.
 - **Backend — Email**: nodemailer sender + templates for verification, password reset, password changed, account-exists notice.
 - **Frontend — Full SPA**: all pages built: Dashboard, Targets, ROE upload, ROE status, Runs, Run Monitor, Findings, Reports, Billing, Settings, Review Queue, Admin (users, tools, models, audit-log), all auth pages, all public/legal pages. **DONE.**
 - **Frontend — Auth integration**: login, signup, session management, email verification, password reset flows all wired to backend API. **DONE.**
@@ -493,8 +539,8 @@ Goal: the engine's `report.json` becomes the single stored artefact, linked to t
 **UI setup (started 2026-11-29): connect `web/frontend/` to the backend.** Do not change Scope Guard logic. Order:
 1. API client (`lib/api.ts`): env base URL, cookies, CSRF header, global 401 handling; all pages use it.
 2. Auth against the real backend; email verification: bypass via env flag for MVP (or SMTP/Mailpit) — decision pending.
-3. Targets menu section: add/list/delete per user.
-4. ROE page: upload, status, read-only view of the Scope Guard rules stored for that ROE.
+3. Targets menu section: add/list/delete per user. **DONE** — plus the admin approval flow (`/admin/targets`), see “Target verification flow” in section 6.
+4. ROE page: upload, status, read-only view of the Scope Guard rules stored for that ROE. The upload form now selects from approved targets only.
 5. Start run: UI sends only `target_id` + `roe_id`; backend checks ROE approved + owner, creates run UUID, launches `core/main.py --run-id`; frontend never sends scope or tools.
 6. Run status page: poll `GET /runs/:id`.
 7. `ReportPage`: replace mock `sample-report.json` with real report (wire `ingestReport` + `/api/run-reports`).
@@ -513,12 +559,13 @@ Expanding Scope Guard adapters beyond nmap and passive ZAP still needs separate 
 - **ROE automated analysis not connected**: every uploaded ROE document is saved with `automated_decision = 'not_connected'` and goes straight to manual review. The fraud-detection algorithm is not built; the current validator does not determine document authenticity.
 - **Risk Scorer not built**: findings have no numeric `risk_score` from a model; the DB columns exist but are unused by the engine.
 - **Scope Guard adapter coverage is intentionally limited**: only nmap and passive single-page ZAP are supported by the engine dispatcher; other tools are not run. ZAP's classic spider remains unsuitable for crawling the Juice Shop SPA. Engine-to-report ingestion is not wired.
-- **Test coverage note:** full backend suite 25/25 and Scope Guard e2e (`scope_test.mjs`) 26/26 pass; earlier "DB-backed tests not run" notes in the progress log are superseded for those suites.
+- **Test coverage note:** full backend suite 40/40 (`cd backend && npm test` against `penflow_test`) and Scope Guard e2e (`scope_test.mjs`) 26/26 pass; earlier "DB-backed tests not run" notes in the progress log are superseded for those suites.
 - **Email verification/password reset** implemented but not verified end-to-end; deferred for MVP (bypass or SMTP — undecided).
 - **Backend has a stale SQLite file**: `backend/data/penflow.db` exists but the real database is Postgres. The SQLite file should not be used.
 - **`.pgverify/` in repo root**: an untracked embedded-Postgres data directory; not in `.gitignore` by name. `AUTH_PROGRESS.md` notes old SQLite files in `backend/data/` as a cleanup item.
 - **ZAP with Juice Shop (SPA)**: `zap_wrapper.py` notes that the classic ZAP spider can't crawl single-page apps like Juice Shop — the AJAX spider would be needed.
 - **Frontend visual bugs**: mentioned as a backlog item but specific bugs are not documented in code.
+- **Target approval vs ownership proof**: target approval is a manual admin decision and does not require the requester's ownership proof to have passed; an admin can approve a `pending` target. Re-opening a reviewed target (or editing the decision) is not supported — a rejected requester must add a new target.
 - **ReAct loop uses a fixed tool order**: `TOOL_ORDER` in `react_loop.py` is a hardcoded list. The LLM does not choose which tools to run or in what order (it only writes report text now).
 - **Report ingestion is not invoked automatically**: `ingestReport(runId, reportFolderName)` persists report JSON and findings for the run owner, but is intentionally not called until an engine/orchestrator caller is added.
 - **ROE Validator is standalone**: `core/roe_validator/` is not wired into the Scope Guard or scan pipeline; `lab_mode` must only be supplied explicitly by a caller.
@@ -549,6 +596,7 @@ Expanding Scope Guard adapters beyond nmap and passive ZAP still needs separate 
 - 2026-11-29 — Phase 8b (frontend only) completed: tool catalog uses confirm-dialog toggles, scope policies have a read-only `/admin/scope-policies` view (route + nav), and the audit log is a plain unfiltered list; models stay read-only. Backend unchanged; all typechecks/builds pass. Missing endpoints (waiting approval): `PUT /admin/models` plus model storage for model change, and `phase`/`binary`/`installed` on `GET /admin/tools` to mirror `check_tools.py`. Files: `web/frontend/src/pages/AppPages.tsx`, `web/frontend/src/router.tsx`, `web/frontend/src/components/ui.tsx`, `AGENTS.md`. Next: await approval for those backend changes.
 - 2026-11-29 — Phase 9 cleanup: removed the unused sample-report mock (`src/data/`), the stale engine-not-connected banner, the demo billing note, the `Toast` component/`.toast` styles, and unused `/app/reports/engine` and `/admin/review-queue` routes; admin self-controls now compare the session user id; added one backend test proving requesters get 403 on `PUT /admin/users/:id` for role change and deactivation. Full suite 32/32 on `penflow_test`; backend tsc/build and frontend typecheck/build pass; role sidebars verified (requester/targets-runs-reports-billing-settings, reviewer/review, admin/review+admin pages). Files: `backend/tests/auth.test.ts`, `web/frontend/src/components/ui.tsx`, `web/frontend/src/pages/AppPages.tsx`, `web/frontend/src/router.tsx`, `web/frontend/src/styles/global.css`, `web/frontend/src/data/` (deleted), `AGENTS.md`. Next: await Phase 9 QA checklist approval.
 - 2026-11-29 — Lab-mode flow fixed: new admin-only `GET /admin/roes` lists all ROEs (including rejected/revoked) with owner/target/status and the `/admin/roes` page adds a confirm-dialog lab-mode toggle; admin lab mode still works on rejected ROEs, requester resubmit re-validates with the stored `lab_mode`, and a new backend guard rejects lab-mode targets other than `127.0.0.1`/`localhost`; requesters remain blocked by `requireRole('admin')`. Added one test covering requester 403 on lab mode plus a successful lab-mode resubmission. Suite 33/33 on `penflow_test`; backend tsc/build and frontend typecheck/build pass. Files: `backend/routes/api.ts`, `backend/tests/auth.test.ts`, `web/frontend/src/pages/AppPages.tsx`, `web/frontend/src/router.tsx`, `web/frontend/src/components/ui.tsx`, `AGENTS.md`. Next: stop and await review.
+- 2026-11-30 — Target verification flow completed end to end. Migration 014 widens `targets.status` to `pending/verified/approved/rejected/blocked` and adds `reviewed_by`, `reviewed_at`, `reject_reason`. Admin-only `GET /api/admin/targets`, `POST /api/admin/targets/:id/approve`, `POST /api/admin/targets/:id/reject`; requester `GET /api/targets/approved`. ROE submission, policy generation, run creation and `/api/internal` policy fetch now require `approved` targets owned by the caller (`400` non-approved, `403` foreign). UI: `/admin/targets` target-requests page with reason box and confirm dialog, Targets page shows review status/reason, ROE upload uses an approved-target dropdown. Seed targets are `approved`; tests updated and one new flow test added. Full backend suite 40/40 on `penflow_test`; backend and frontend typechecks pass (frontend UI not opened in a browser). Files: `backend/db/migrations/014_target_review.sql`, `backend/db/index.ts`, `backend/db/seed.ts`, `backend/routes/api.ts`, `backend/routes/internal.ts`, `backend/scripts/scope_test.mjs`, `backend/tests/auth.test.ts`, `web/frontend/src/lib/types.ts`, `web/frontend/src/pages/AppPages.tsx`, `web/frontend/src/router.tsx`, `web/frontend/src/components/ui.tsx`, `AGENTS.md`. Next: wire report ingestion / run-reports endpoints, or await the next task.
 
 ---
 

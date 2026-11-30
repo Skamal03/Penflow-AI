@@ -207,7 +207,7 @@ def build_policy(
         f"Schema: {json.dumps(EXTRACTION_SCHEMA, separators=(',', ':'))}"
     )
     
-    user_prompt = json.dumps({"roe_rules": rules, "ask": asked}, ensure_ascii=True)
+    user_prompt = json.dumps({"roe_rules": rules, "ask": available}, ensure_ascii=True)
     if ask_fn is None and CONFIGURED_MODEL != MODEL:
         raise PolicyBuildError(f"Scope extraction requires the {MODEL} Groq model.")
     call = ask_fn or (lambda messages, max_tokens, temperature: ask(
