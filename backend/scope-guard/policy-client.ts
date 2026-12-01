@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -52,28 +53,95 @@ const requiredBlockedActions = [
 ];
 const catalogToolNames = new Set(Object.keys(toolCaps));
 
-function execRunner(inputPath: string): Promise<string> {
-  const command = process.env.PENFLOW_PYTHON || resolve(
+// ---------------------------------------------------------------------------
+// Python resolution
+// A venv's python.exe is only a launcher: it points to the base Python written
+// in core/.venv/pyvenv.cfg. If the project was copied from another PC/user,
+// that base Python no longer exists and the launcher fails even though the
+// file is present. So we PROBE each candidate instead of just checking it exists.
+// ---------------------------------------------------------------------------
+type PythonCommand = { command: string; prefixArgs: string[] };
+
+let resolvedPython: PythonCommand | null = null;
+
+function pythonCandidates(): PythonCommand[] {
+  const list: PythonCommand[] = [];
+  const fromEnv = process.env.PENFLOW_PYTHON?.trim();
+  if (fromEnv) list.push({ command: fromEnv, prefixArgs: [] });
+
+  const venvPython = resolve(
     coreDir,
     process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python',
   );
-  return new Promise((resolvePromise, reject) => {
-    execFile(command, ['-m', 'scope_guard', 'build', '--input', inputPath], {
-      cwd: coreDir,
-      windowsHide: true,
-      timeout: 180_000,
-      maxBuffer: 1024 * 1024,
-    }, (error, stdout, stderr) => {
-      if (error) {
-        reject(new Error(stderr.trim() || 'The scope policy builder failed.'));
-        return;
-      }
-      resolvePromise(stdout);
-    });
+  if (existsSync(venvPython)) list.push({ command: venvPython, prefixArgs: [] });
+
+  if (process.platform === 'win32') {
+    list.push({ command: 'py', prefixArgs: ['-3'] });
+    list.push({ command: 'python', prefixArgs: [] });
+  } else {
+    list.push({ command: 'python3', prefixArgs: [] });
+    list.push({ command: 'python', prefixArgs: [] });
+  }
+  return list;
+}
+
+function probePython(candidate: PythonCommand): Promise<boolean> {
+  return new Promise((resolvePromise) => {
+    execFile(
+      candidate.command,
+      [...candidate.prefixArgs, '-c', 'import scope_guard'],
+      { cwd: coreDir, windowsHide: true, timeout: 15_000 },
+      (error) => resolvePromise(!error),
+    );
   });
 }
 
-let runner = execRunner;
+async function resolvePython(): Promise<PythonCommand> {
+  if (resolvedPython) return resolvedPython;
+  const tried: string[] = [];
+  for (const candidate of pythonCandidates()) {
+    if (await probePython(candidate)) {
+      resolvedPython = candidate;
+      return candidate;
+    }
+    tried.push([candidate.command, ...candidate.prefixArgs].join(' '));
+  }
+  console.error('[scope-guard] No working Python found. Tried:', tried);
+  throw new Error(
+    'No working Python was found for the scope policy builder. '
+    + 'Recreate core/.venv or set PENFLOW_PYTHON in backend/.env.',
+  );
+}
+
+async function execRunner(inputPath: string): Promise<string> {
+  const python = await resolvePython();
+  return new Promise((resolvePromise, reject) => {
+    execFile(
+      python.command,
+      [...python.prefixArgs, '-X', 'utf8', '-m', 'scope_guard', 'build', '--input', inputPath],
+      {
+        cwd: coreDir,
+        windowsHide: true,
+        timeout: 180_000,
+        maxBuffer: 1024 * 1024,
+        env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          // Full detail goes to the server log only, never to the UI.
+          console.error('[scope-guard] builder failed:', error.message, stderr?.trim());
+          // Force a re-probe next time in case the environment changed.
+          resolvedPython = null;
+          reject(new Error(stderr?.trim().split('\n').pop() || 'The scope policy builder failed.'));
+          return;
+        }
+        resolvePromise(stdout);
+      },
+    );
+  });
+}
+
+let runner: PolicyBuilderRunner = execRunner;
 
 export function setPolicyBuilderRunner(nextRunner: PolicyBuilderRunner): () => void {
   const previous = runner;
